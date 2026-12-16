@@ -15,17 +15,22 @@
 #include <linux/init.h>
 #include <linux/if_ether.h>
 #include <linux/if_vlan.h>
+#include <linux/ipv6.h>
 #include <linux/semaphore.h>
 #include <linux/netfilter_ipv4.h>
 #include <linux/u64_stats_sync.h>
 #include <linux/version.h>
 
 #include <net/genetlink.h>
+#include <net/rtnetlink.h>
 #include <net/route.h>
 #include <net/sock.h>
 #include <net/ip.h>
 #include <net/icmp.h>
 #include <net/flow.h>
+#ifdef flowi4_dscp
+#include <net/inet_dscp.h>
+#endif
 #include <net/xfrm.h>
 #include <net/net_namespace.h>
 #include <net/netns/generic.h>
@@ -58,6 +63,32 @@
 #define RHEL_MAJOR 0
 #endif
 
+#ifndef RCU_INIT_POINTER
+#define RCU_INIT_POINTER(p, v) do { (p) = (v); } while (0)
+#endif
+
+#ifndef skb_mac_header_was_set
+#define skb_mac_header_was_set(skb) \
+	((skb)->mac_header != (typeof((skb)->mac_header))~0U)
+#endif
+
+/* ipv6.disable=1 leaves the IPv6 FIB uninitialized, so ip6_route_output()
+ * oopses; ipv6_mod_enabled() detects that (and CONFIG_IPV6=n) since 4.8 */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,8,0)
+#define ipoe_ipv6_enabled() ipv6_mod_enabled()
+#else
+#define ipoe_ipv6_enabled() 1
+#endif
+
+static inline void ipoe_flowi4_set_tos(struct flowi4 *fl4, __u8 dsfield)
+{
+#ifdef flowi4_dscp
+	fl4->flowi4_dscp = inet_dsfield_to_dscp(dsfield);
+#else
+	fl4->flowi4_tos = dsfield;
+#endif
+}
+
 struct ipoe_stats {
 	struct u64_stats_sync sync;
 	u64 packets;
@@ -82,6 +113,14 @@ struct ipoe_session {
 	struct net_device *link_dev;
 
 	atomic_t refs;
+
+	/* set under ipoe_wlock by whoever starts tearing the session down,
+	 * so that the genl and the rtnetlink path do not do it twice */
+	unsigned int dying:1;
+	/* set under ipoe_wlock once the session is on ipoe_list2 (and friends) */
+	unsigned int linked:1;
+	/* set under ipoe_wlock while ses->entry3 is linked into ipoe_list3 */
+	unsigned int on_list3:1;
 
 	struct ipoe_stats __percpu *rx_stats;
 	struct ipoe_stats __percpu *tx_stats;
@@ -160,10 +199,14 @@ static struct ipoe_session *ipoe_lookup(__be32 addr);
 static int ipoe_do_nat(struct sk_buff *skb, __be32 new_addr, int to_peer);
 static int ipoe_queue_u(struct sk_buff *skb, __be32 addr);
 static int ipoe_lookup1_u(__be32 addr, unsigned long *ts);
+static void ipoe_update_link_headroom(struct net_device *dev,
+				      struct net_device *link_dev);
+static void ipoe_link_dev_clear(struct ipoe_session *ses);
 
 static struct net *pick_net(struct sk_buff *skb);
 
 static const struct net_device_ops ipoe_netdev_ops;
+static struct notifier_block ipoe_netdev_notifier;
 
 static struct genl_family ipoe_nl_family;
 #if LINUX_VERSION_CODE < KERNEL_VERSION(3,13,0) && RHEL_MAJOR < 7
@@ -263,7 +306,7 @@ static int check_nat_required(struct sk_buff *skb, struct net_device *link)
 
 	memset(&fl4, 0, sizeof(fl4));
 	fl4.daddr = iph->daddr;
-	fl4.flowi4_tos = RT_TOS(0);
+	ipoe_flowi4_set_tos(&fl4, RT_TOS(0));
 	fl4.flowi4_scope = RT_SCOPE_UNIVERSE;
 	rt = ip_route_output_key(net, &fl4);
 	if (IS_ERR(rt))
@@ -429,12 +472,47 @@ static struct net *pick_net(struct sk_buff *skb)
 	return 0;
 }*/
 
+/* Keep enough headroom for an Ethernet header plus QinQ tags when the
+ * session is later bound to a VLAN link device. */
+static void ipoe_update_link_headroom(struct net_device *dev,
+				      struct net_device *link_dev)
+{
+	unsigned int hlen = ETH_HLEN + 2 * VLAN_HLEN;
+
+	if (link_dev) {
+		unsigned int link_hlen = link_dev->hard_header_len +
+			link_dev->needed_headroom;
+
+		if (link_hlen > hlen)
+			hlen = link_hlen;
+	}
+
+	dev->hard_header_len = ETH_HLEN;
+	dev->needed_headroom = hlen > ETH_HLEN ? hlen - ETH_HLEN : 0;
+}
+
+/* Clear and drop the cached link device after readers leave RCU sections.
+ * Caller must serialize writers (ipoe_wlock / rtnl teardown). */
+static void ipoe_link_dev_clear(struct ipoe_session *ses)
+{
+	struct net_device *link_dev = ses->link_dev;
+
+	if (!link_dev)
+		return;
+
+	rcu_assign_pointer(ses->link_dev, NULL);
+	synchronize_rcu();
+	dev_put(link_dev);
+}
+
 static netdev_tx_t ipoe_xmit(struct sk_buff *skb, struct net_device *dev)
 {
 	struct ipoe_session *ses = netdev_priv(dev);
 	struct net_device_stats *stats = &dev->stats;
+	struct net_device *link_dev;
 	struct iphdr  *iph;
 	struct sk_buff *skb1;
+	struct ethhdr *eth;
 	//struct dst_entry *dst;
 	/*struct arphdr *arp;
 	unsigned char *arp_ptr;
@@ -499,16 +577,27 @@ static netdev_tx_t ipoe_xmit(struct sk_buff *skb, struct net_device *dev)
 
 	ipoe_update_stats(skb, this_cpu_ptr(ses->tx_stats), ETH_HLEN);
 
-	if (ses->link_dev) {
-		struct ethhdr *eth = (struct ethhdr *)skb->data;
+	rcu_read_lock();
+	link_dev = rcu_dereference(ses->link_dev);
+	if (link_dev) {
+		if (!pskb_may_pull(skb, ETH_HLEN) || skb_cow_head(skb, 0)) {
+			rcu_read_unlock();
+			goto drop;
+		}
+
+		eth = (struct ethhdr *)skb->data;
 		memcpy(eth->h_dest, ses->u.hwaddr, ETH_ALEN);
-		memcpy(eth->h_source, ses->link_dev->dev_addr, ETH_ALEN);
+		memcpy(eth->h_source, link_dev->dev_addr, ETH_ALEN);
 
-		skb->dev = ses->link_dev;
+		dev_hold(link_dev);
+		skb->dev = link_dev;
+		rcu_read_unlock();
+
 		dev_queue_xmit(skb);
-
+		dev_put(link_dev);
 		return NETDEV_TX_OK;
 	}
+	rcu_read_unlock();
 
 drop:
 	stats->tx_dropped++;
@@ -565,6 +654,12 @@ static int ipoe_queue_u(struct sk_buff *skb, __u32 addr)
 
 	//pr_info("queue %08x\n", addr);
 
+	/* Softirq RCU no longer protects skb->dev once we leave receive.
+	 * Keep the ifindex and drop the dangling pointer before queueing. */
+	if (!skb->skb_iif && skb->dev)
+		skb->skb_iif = skb->dev->ifindex;
+	skb->dev = NULL;
+
 	skb_queue_tail(&ipoe_queue, skb);
 	schedule_work(&ipoe_queue_work);
 
@@ -607,6 +702,10 @@ static void ipoe_process_queue(struct work_struct *w)
 
 			if (!e) {
 				e = kmalloc(sizeof(*e), GFP_KERNEL);
+				if (!e) {
+					kfree_skb(skb);
+					continue;
+				}
 				e->addr = saddr;
 				e->tstamp = jiffies;
 
@@ -639,10 +738,12 @@ static void ipoe_process_queue(struct work_struct *w)
 				if (!ns)
 					goto nl_err;
 
-				if (nla_put_u32(report_skb, IPOE_ATTR_IFINDEX, skb->dev ? skb->dev->ifindex : skb->skb_iif))
+				if (nla_put_u32(report_skb, IPOE_ATTR_IFINDEX, skb->skb_iif))
 					goto nl_err;
 
 				if (likely(skb->protocol == htons(ETH_P_IP))) {
+					if (!skb_mac_header_was_set(skb))
+						goto nl_err;
 					eth = eth_hdr(skb);
 					if (nla_put(report_skb, IPOE_ATTR_ETH_HDR, sizeof(*eth), eth))
 						goto nl_err;
@@ -731,6 +832,37 @@ static struct ipoe_session *ipoe_lookup(__be32 addr)
 	return NULL;
 }
 
+static void ipoe_list3_add(struct ipoe_session *ses)
+{
+	if (ses->on_list3)
+		return;
+
+	list_add_tail_rcu(&ses->entry3,
+			  &ipoe_list3[ses->u.hwaddr[ETH_ALEN - 1]]);
+	ses->on_list3 = 1;
+}
+
+static void ipoe_list3_del(struct ipoe_session *ses)
+{
+	if (!ses->on_list3)
+		return;
+
+	list_del_rcu(&ses->entry3);
+	ses->on_list3 = 0;
+}
+
+static void ipoe_session_unlink(struct ipoe_session *ses)
+{
+	if (!ses->linked)
+		return;
+
+	if (ses->peer_addr)
+		list_del_rcu(&ses->entry);
+	list_del(&ses->entry2);
+	ipoe_list3_del(ses);
+	ses->linked = 0;
+}
+
 static struct ipoe_session *ipoe_lookup_hwaddr(__u8 *hwaddr)
 {
 	struct ipoe_session *ses;
@@ -771,7 +903,7 @@ static struct ipoe_session *ipoe_lookup_rt4(struct sk_buff *skb, __be32 addr, st
 
 	memset(&fl4, 0, sizeof(fl4));
 	fl4.daddr = addr;
-	fl4.flowi4_tos = RT_TOS(0);
+	ipoe_flowi4_set_tos(&fl4, RT_TOS(0));
 	fl4.flowi4_scope = RT_SCOPE_UNIVERSE;
 	rt = ip_route_output_key(net, &fl4);
 	if (IS_ERR(rt))
@@ -830,7 +962,7 @@ static rx_handler_result_t ipoe_recv(struct sk_buff **pskb)
 	struct ipoe_session *ses = NULL;
 	struct iphdr *iph = NULL;
 	struct ipv6hdr *ip6h = NULL;
-	struct ethhdr *eth = eth_hdr(skb);
+	struct ethhdr *eth;
 	int noff;
 	struct net_device_stats *stats;
 	__be32 saddr;
@@ -841,6 +973,11 @@ static rx_handler_result_t ipoe_recv(struct sk_buff **pskb)
 	if (unlikely(skb->pkt_type == PACKET_LOOPBACK))
 		return RX_HANDLER_PASS;
 
+	skb = skb_share_check(skb, GFP_ATOMIC);
+	if (!skb)
+		return RX_HANDLER_CONSUMED;
+	*pskb = skb;
+
 	noff = skb_network_offset(skb);
 
 	if (likely(skb->protocol == htons(ETH_P_IP))) {
@@ -848,6 +985,7 @@ static rx_handler_result_t ipoe_recv(struct sk_buff **pskb)
 			return RX_HANDLER_PASS;
 
 		iph = ip_hdr(skb);
+		eth = eth_hdr(skb);
 		saddr = iph->saddr;
 
 		if (!saddr || saddr == 0xffffffff)
@@ -878,10 +1016,14 @@ static rx_handler_result_t ipoe_recv(struct sk_buff **pskb)
 			return RX_HANDLER_CONSUMED;
 		}
 	} else if (skb->protocol == htons(ETH_P_IPV6)) {
+		if (!ipoe_ipv6_enabled())
+			return RX_HANDLER_PASS;
+
 		if (!pskb_may_pull(skb, sizeof(*ip6h) + noff))
 			return RX_HANDLER_PASS;
 
 		ip6h = ipv6_hdr(skb);
+		eth = eth_hdr(skb);
 
 		if (ip6h->saddr.s6_addr16[0] == htons(0xfe80)) {
 			ses = ipoe_lookup_hwaddr(eth->h_source);
@@ -913,8 +1055,13 @@ static rx_handler_result_t ipoe_recv(struct sk_buff **pskb)
 	else if (memcmp(eth->h_source, ses->u.hwaddr, ETH_ALEN))
 		goto drop;
 
-	if (skb->protocol == htons(ETH_P_IP) && ses->addr > 1 && check_nat_required(skb, ses->link_dev) && ipoe_do_nat(skb, ses->addr, 0))
-		goto drop;
+	if (skb->protocol == htons(ETH_P_IP) && ses->addr > 1) {
+		struct net_device *link_dev = rcu_dereference(ses->link_dev);
+
+		if (check_nat_required(skb, link_dev) &&
+		    ipoe_do_nat(skb, ses->addr, 0))
+			goto drop;
+	}
 
 	skb->dev = ses->dev;
 	skb->skb_iif = ses->dev->ifindex;
@@ -1056,7 +1203,9 @@ static void ipoe_free_netdev(struct net_device *dev)
 	free_netdev(dev);
 }
 #else
-static void ipoe_netdev_uninit(struct net_device *dev)
+/* Free per-CPU stats only after synchronize_net() in unregister; ndo_uninit
+ * runs too early for in-flight xmit/recv/stats64 readers. */
+static void ipoe_free_netdev(struct net_device *dev)
 {
 	struct ipoe_session *ses = netdev_priv(dev);
 
@@ -1064,7 +1213,10 @@ static void ipoe_netdev_uninit(struct net_device *dev)
 		free_percpu(ses->rx_stats);
 	if (ses->tx_stats)
 		free_percpu(ses->tx_stats);
+}
 
+static void ipoe_netdev_uninit(struct net_device *dev)
+{
 	dev_put(dev);
 }
 #endif
@@ -1074,12 +1226,18 @@ static int ipoe_hard_header(struct sk_buff *skb, struct net_device *dev,
 			       const void *saddr, unsigned len)
 {
 	const struct ipoe_session *ses = netdev_priv(dev);
+	struct net_device *link_dev;
+	int ret;
 
-	if (ses->link_dev)
-		return dev_hard_header(skb, ses->link_dev, type, daddr,
-			       saddr, len);
+	rcu_read_lock();
+	link_dev = rcu_dereference(ses->link_dev);
+	if (link_dev)
+		ret = dev_hard_header(skb, link_dev, type, daddr, saddr, len);
 	else
-		return eth_header(skb, dev, type, daddr, saddr, len);
+		ret = eth_header(skb, dev, type, daddr, saddr, len);
+	rcu_read_unlock();
+
+	return ret;
 }
 
 static const struct header_ops ipoe_hard_header_ops = {
@@ -1092,6 +1250,75 @@ static const struct header_ops ipoe_hard_header_ops = {
 	.cache_update	= eth_header_cache_update,
 };
 
+/* Is anybody subscribed to our packet group, i.e. is a control daemon
+ * running at all? */
+static int ipoe_ctrl_attached(void)
+{
+#if LINUX_VERSION_CODE < KERNEL_VERSION(3,13,0) && RHEL_MAJOR < 7
+	return netlink_has_listeners(init_net.genl_sock, ipoe_nl_mcg.id);
+#else
+	return genl_has_listeners(&ipoe_nl_family, &init_net, 0);
+#endif
+}
+
+/* Sessions are created through IPOE_CMD_CREATE, which also sets up the
+ * private state.  A device made by rtnetlink would have none of it, so
+ * refuse 'ip link add ... type ipoe' explicitly. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0)
+static int ipoe_newlink(struct net_device *dev,
+			struct rtnl_newlink_params *params,
+			struct netlink_ext_ack *extack)
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(4,13,0)
+static int ipoe_newlink(struct net *src_net, struct net_device *dev,
+			struct nlattr *tb[], struct nlattr *data[],
+			struct netlink_ext_ack *extack)
+#else
+static int ipoe_newlink(struct net *src_net, struct net_device *dev,
+			struct nlattr *tb[], struct nlattr *data[])
+#endif
+{
+	return -EOPNOTSUPP;
+}
+
+/* Called by rtnetlink with rtnl held, so the teardown ipoe_nl_cmd_delete()
+ * does after dropping ipoe_wlock has to happen here as well. */
+static void ipoe_dellink(struct net_device *dev, struct list_head *head)
+{
+	struct ipoe_session *ses = netdev_priv(dev);
+
+	down(&ipoe_wlock);
+
+	if (ses->dying) {
+		/* the genl path is already removing it, it will unregister
+		 * the device itself once it gets rtnl */
+		up(&ipoe_wlock);
+		return;
+	}
+
+	ses->dying = 1;
+	ipoe_session_unlink(ses);
+
+	up(&ipoe_wlock);
+
+	/* A session left behind by a dead daemon looks exactly like one that
+	 * is still in use, so removing it can not be refused on state alone.
+	 * Complain only if somebody is still subscribed to our multicast
+	 * group, which means a daemon is around to be surprised by it. */
+	if (ses->peer_addr && ipoe_ctrl_attached())
+		pr_warn("ipoe: %s: removed through rtnetlink while bound to %pI4"
+			" and a control daemon is attached\n",
+			dev->name, &ses->peer_addr);
+
+	synchronize_rcu();
+
+	while (atomic_read(&ses->refs))
+		schedule_timeout_uninterruptible(1);
+
+	ipoe_link_dev_clear(ses);
+
+	unregister_netdevice_queue(dev, head);
+}
+
 static void ipoe_netdev_setup(struct net_device *dev)
 {
 	dev->netdev_ops = &ipoe_netdev_ops;
@@ -1099,19 +1326,23 @@ static void ipoe_netdev_setup(struct net_device *dev)
 	dev->destructor = ipoe_free_netdev;
 #else
 	dev->needs_free_netdev = true;
+	dev->priv_destructor = ipoe_free_netdev;
 #endif
 
 	dev->type = ARPHRD_ETHER;
-	dev->hard_header_len = 0;
+	dev->hard_header_len = ETH_HLEN;
+	dev->needed_headroom = 2 * VLAN_HLEN;
 	dev->mtu = ETH_DATA_LEN;
 	dev->flags = IFF_MULTICAST | IFF_POINTOPOINT;
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4,1,0)
 	dev->iflink = 0;
 #endif
 	dev->addr_len = ETH_ALEN;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0)
+	/* HAVE_NETNS_* come from the Makefile header probe; the version
+	 * checks are only a fallback when the probe could not run. */
+#if defined(HAVE_NETNS_IMMUTABLE) || LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0)
 	dev->netns_immutable = true;
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6,12,0)
+#elif defined(HAVE_NETNS_LOCAL) || LINUX_VERSION_CODE >= KERNEL_VERSION(6,12,0)
 	dev->netns_local = true;
 #else
 	dev->features  |= NETIF_F_NETNS_LOCAL;
@@ -1120,6 +1351,14 @@ static void ipoe_netdev_setup(struct net_device *dev)
 	dev->header_ops	= &ipoe_hard_header_ops;
 	dev->priv_flags &= ~IFF_XMIT_DST_RELEASE;
 }
+
+static struct rtnl_link_ops ipoe_link_ops __read_mostly = {
+	.kind		= "ipoe",
+	.priv_size	= sizeof(struct ipoe_session),
+	.setup		= ipoe_netdev_setup,
+	.newlink	= ipoe_newlink,
+	.dellink	= ipoe_dellink,
+};
 
 static int ipoe_create(__be32 peer_addr, __be32 addr, __be32 gw, int ifindex, const __u8 *hwaddr)
 {
@@ -1134,6 +1373,10 @@ static int ipoe_create(__be32 peer_addr, __be32 addr, __be32 gw, int ifindex, co
 		link_dev = dev_get_by_index(&init_net, ifindex);
 		if (!link_dev)
 			return -EINVAL;
+		if (link_dev->type != ARPHRD_ETHER) {
+			dev_put(link_dev);
+			return -EINVAL;
+		}
 	}
 
 	sprintf(name, "ipoe%%d");
@@ -1159,11 +1402,14 @@ static int ipoe_create(__be32 peer_addr, __be32 addr, __be32 gw, int ifindex, co
 	ses = netdev_priv(dev);
 	memset(ses, 0, sizeof(*ses));
 	atomic_set(&ses->refs, 0);
+	INIT_LIST_HEAD(&ses->entry);
+	INIT_LIST_HEAD(&ses->entry2);
+	INIT_LIST_HEAD(&ses->entry3);
 	ses->dev = dev;
 	ses->addr = addr;
 	ses->peer_addr = peer_addr;
 	ses->gw = gw;
-	ses->link_dev = link_dev;
+	RCU_INIT_POINTER(ses->link_dev, link_dev);
 	memcpy(ses->u.hwaddr, hwaddr, ETH_ALEN);
 	ses->rx_stats = alloc_percpu(struct ipoe_stats);
 	ses->tx_stats = alloc_percpu(struct ipoe_stats);
@@ -1181,6 +1427,7 @@ static int ipoe_create(__be32 peer_addr, __be32 addr, __be32 gw, int ifindex, co
 #endif
 		memcpy(dev->broadcast, link_dev->broadcast, ETH_ALEN);
 	}
+	ipoe_update_link_headroom(dev, link_dev);
 
 	if (addr)
 		dev->flags |= IFF_NOARP;
@@ -1196,24 +1443,32 @@ static int ipoe_create(__be32 peer_addr, __be32 addr, __be32 gw, int ifindex, co
 	}*/
 
 	dev->tx_queue_len = 100;
+	dev->rtnl_link_ops = &ipoe_link_ops;
 
 	rtnl_lock();
 	r = register_netdevice(dev);
-	rtnl_unlock();
-	if (r < 0)
+	if (r < 0) {
+		rtnl_unlock();
 		goto failed_free;
-
+	}
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4,12,0)
+	/* Hold before dropping rtnl so dellink cannot drop the last ref. */
 	dev_hold(dev);
 #endif
-
+	rtnl_unlock();
 
 	down(&ipoe_wlock);
+	if (ses->dying) {
+		/* ipoe_dellink() won the race after register_netdevice(). */
+		up(&ipoe_wlock);
+		return -ENODEV;
+	}
 	if (peer_addr)
 		list_add_tail_rcu(&ses->entry, &ipoe_list[h]);
 	list_add_tail(&ses->entry2, &ipoe_list2);
 	if (link_dev)
-		list_add_tail_rcu(&ses->entry3, &ipoe_list3[ses->u.hwaddr[ETH_ALEN - 1]]);
+		ipoe_list3_add(ses);
+	ses->linked = 1;
 	r = dev->ifindex;
 	up(&ipoe_wlock);
 
@@ -1369,12 +1624,17 @@ static int ipoe_nl_cmd_delete(struct sk_buff *skb, struct genl_info *info)
 
 	//pr_info("ipoe: delete %08x\n", ses->peer_addr);
 
-	if (ses->peer_addr)
-		list_del_rcu(&ses->entry);
-	list_del(&ses->entry2);
-	if (ses->u.hwaddr_u)
-		list_del_rcu(&ses->entry3);
+	if (ses->dying) {
+		/* already on its way out through ipoe_dellink() or a flush */
+		ret = 0;
+		goto out_unlock;
+	}
 
+	ses->dying = 1;
+	ipoe_session_unlink(ses);
+
+	/* drop the lock before sleeping in synchronize_rcu() and taking rtnl
+	 * in unregister_netdev() */
 	up(&ipoe_wlock);
 
 	synchronize_rcu();
@@ -1382,16 +1642,59 @@ static int ipoe_nl_cmd_delete(struct sk_buff *skb, struct genl_info *info)
 	while (atomic_read(&ses->refs))
 		schedule_timeout_uninterruptible(1);
 
-	if (ses->link_dev)
-		dev_put(ses->link_dev);
+	ipoe_link_dev_clear(ses);
 
 	unregister_netdev(ses->dev);
 
-	ret = 0;
+	return 0;
 
 out_unlock:
 	up(&ipoe_wlock);
 	return ret;
+}
+
+static int ipoe_nl_cmd_flush(struct sk_buff *skb, struct genl_info *info)
+{
+	struct ipoe_session *ses;
+	LIST_HEAD(list);
+	LIST_HEAD(kill_list);
+
+	down(&ipoe_wlock);
+
+	list_splice_init(&ipoe_list2, &list);
+
+	list_for_each_entry(ses, &list, entry2) {
+		ses->dying = 1;
+		if (ses->peer_addr)
+			list_del_rcu(&ses->entry);
+		ipoe_list3_del(ses);
+		ses->linked = 0;
+	}
+
+	up(&ipoe_wlock);
+
+	if (list_empty(&list))
+		return 0;
+
+	/* a single grace period covers the whole batch */
+	synchronize_rcu();
+
+	list_for_each_entry(ses, &list, entry2) {
+		while (atomic_read(&ses->refs))
+			schedule_timeout_uninterruptible(1);
+
+		ipoe_link_dev_clear(ses);
+	}
+
+	rtnl_lock();
+	list_for_each_entry(ses, &list, entry2)
+		unregister_netdevice_queue(ses->dev, &kill_list);
+	unregister_netdevice_many(&kill_list);
+	rtnl_unlock();
+
+	/* the sessions are freed by now, do not touch 'list' again */
+
+	return 0;
 }
 
 static int ipoe_nl_cmd_modify(struct sk_buff *skb, struct genl_info *info)
@@ -1401,10 +1704,17 @@ static int ipoe_nl_cmd_modify(struct sk_buff *skb, struct genl_info *info)
 	struct in_device *in_dev;
 	struct ipoe_session *ses, *ses1;
 	int ifindex;
+	int need_rtnl = 0;
 	__be32 peer_addr;
 
 	if (!info->attrs[IPOE_ATTR_IFINDEX])
 		return -EINVAL;
+
+	/* IPV4_DEVCONF updates need rtnl; take it before ipoe_wlock. */
+	if (info->attrs[IPOE_ATTR_ADDR]) {
+		rtnl_lock();
+		need_rtnl = 1;
+	}
 
 	down(&ipoe_wlock);
 
@@ -1420,6 +1730,11 @@ static int ipoe_nl_cmd_modify(struct sk_buff *skb, struct genl_info *info)
 		goto out_unlock;
 
 	ses = netdev_priv(dev);
+
+	if (ses->dying || !ses->linked) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
 
 	if (info->attrs[IPOE_ATTR_PEER_ADDR]) {
 		peer_addr = nla_get_be32(info->attrs[IPOE_ATTR_PEER_ADDR]);
@@ -1455,17 +1770,22 @@ static int ipoe_nl_cmd_modify(struct sk_buff *skb, struct genl_info *info)
 
 			if (!link_dev)
 				goto out_unlock;
+			if (link_dev->type != ARPHRD_ETHER) {
+				dev_put(link_dev);
+				ret = -EINVAL;
+				goto out_unlock;
+			}
 		} else
 			link_dev = NULL;
 
 		old_dev = ses->link_dev;
-		ses->link_dev = link_dev;
+		rcu_assign_pointer(ses->link_dev, link_dev);
 
 		if (old_dev) {
-			dev_put(old_dev);
-			list_del_rcu(&ses->entry3);
+			ipoe_list3_del(ses);
 			ses->u.hwaddr_u = 0;
 			synchronize_rcu();
+			dev_put(old_dev);
 		}
 
 		if (link_dev) {
@@ -1476,7 +1796,9 @@ static int ipoe_nl_cmd_modify(struct sk_buff *skb, struct genl_info *info)
 			memcpy(dev->dev_addr, link_dev->dev_addr, ETH_ALEN);
 #endif
 			memcpy(dev->broadcast, link_dev->broadcast, ETH_ALEN);
+			ipoe_list3_add(ses);
 		}
+		ipoe_update_link_headroom(dev, link_dev);
 	}
 
 	if (info->attrs[IPOE_ATTR_ADDR]) {
@@ -1499,9 +1821,11 @@ static int ipoe_nl_cmd_modify(struct sk_buff *skb, struct genl_info *info)
 		ses->gw = nla_get_u32(info->attrs[IPOE_ATTR_GW_ADDR]);
 
 	if (info->attrs[IPOE_ATTR_HWADDR]) {
+		if (ses->on_list3)
+			ipoe_list3_del(ses);
 		nla_memcpy(ses->u.hwaddr, info->attrs[IPOE_ATTR_HWADDR], ETH_ALEN);
 		if (ses->link_dev)
-			list_add_tail_rcu(&ses->entry3, &ipoe_list3[ses->u.hwaddr[ETH_ALEN - 1]]);
+			ipoe_list3_add(ses);
 	}
 
 	//pr_info("ipoe: modify %08x %08x\n", ses->peer_addr, ses->addr);
@@ -1510,6 +1834,8 @@ static int ipoe_nl_cmd_modify(struct sk_buff *skb, struct genl_info *info)
 
 out_unlock:
 	up(&ipoe_wlock);
+	if (need_rtnl)
+		rtnl_unlock();
 	return ret;
 }
 
@@ -1553,7 +1879,11 @@ static int ipoe_nl_cmd_dump_sessions(struct sk_buff *skb, struct netlink_callbac
 #else
 		if (fill_info(skb, ses, NETLINK_CB(cb->skb).portid, cb->nlh->nlmsg_seq) < 0)
 #endif
+		{
+			/* this one did not fit, resume from it next time */
+			idx--;
 			break;
+		}
 	}
 
 	up(&ipoe_wlock);
@@ -1656,6 +1986,11 @@ static int ipoe_nl_cmd_add_interface(struct sk_buff *skb, struct genl_info *info
 	if (!dev) {
 		rtnl_unlock();
 		return -ENODEV;
+	}
+
+	if (dev->type != ARPHRD_ETHER) {
+		rtnl_unlock();
+		return -EINVAL;
 	}
 
 	i = kmalloc(sizeof(*i), GFP_KERNEL);
@@ -1866,6 +2201,14 @@ static const struct genl_ops ipoe_nl_ops[] = {
 		.policy = ipoe_nl_policy,
 #endif
 	},
+	{
+		.cmd = IPOE_CMD_FLUSH,
+		.doit = ipoe_nl_cmd_flush,
+		.flags = GENL_ADMIN_PERM,
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5,2,0)
+		.policy = ipoe_nl_policy,
+#endif
+	},
 };
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(3,13,0) && RHEL_MAJOR < 7
@@ -1909,6 +2252,59 @@ static const struct net_device_ops ipoe_netdev_ops = {
 #endif
 };
 
+/* Release held link_dev refs and rx_handlers so parent unregister can finish. */
+static int ipoe_netdev_event(struct notifier_block *this,
+			     unsigned long event, void *ptr)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3,11,0)
+	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+#else
+	struct net_device *dev = ptr;
+#endif
+	struct ipoe_session *ses;
+	struct ipoe_iface *i, *tmp;
+
+	if (event != NETDEV_UNREGISTER)
+		return NOTIFY_DONE;
+
+	if (!net_eq(dev_net(dev), &init_net))
+		return NOTIFY_DONE;
+
+	list_for_each_entry_safe(i, tmp, &ipoe_interfaces, entry) {
+		if (i->ifindex != dev->ifindex)
+			continue;
+
+		if (rcu_dereference(dev->rx_handler) == ipoe_recv)
+			netdev_rx_handler_unregister(dev);
+
+		list_del(&i->entry);
+		kfree_rcu(i, rcu_head);
+		break;
+	}
+
+	down(&ipoe_wlock);
+	list_for_each_entry(ses, &ipoe_list2, entry2) {
+		if (ses->link_dev != dev)
+			continue;
+
+		ipoe_list3_del(ses);
+		ses->u.hwaddr_u = 0;
+		rcu_assign_pointer(ses->link_dev, NULL);
+		/* Drop the ref that kept unregister waiting; no further
+		 * synchronize here - notifier already runs under rtnl before
+		 * netdev_wait_allrefs(). */
+		dev_put(dev);
+		ipoe_update_link_headroom(ses->dev, NULL);
+	}
+	up(&ipoe_wlock);
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block ipoe_netdev_notifier = {
+	.notifier_call = ipoe_netdev_event,
+};
+
 /*static struct pernet_operations ipoe_net_ops = {
 	.init = ipoe_init_net,
 	.exit = ipoe_exit_net,
@@ -1936,6 +2332,19 @@ static int __init ipoe_init(void)
 	skb_queue_head_init(&ipoe_queue);
 	INIT_WORK(&ipoe_queue_work, ipoe_process_queue);
 
+	err = register_netdevice_notifier(&ipoe_netdev_notifier);
+	if (err < 0) {
+		printk(KERN_INFO "ipoe: can't register netdevice notifier\n");
+		return err;
+	}
+
+	err = rtnl_link_register(&ipoe_link_ops);
+	if (err < 0) {
+		printk(KERN_INFO "ipoe: can't register link operations\n");
+		unregister_netdevice_notifier(&ipoe_netdev_notifier);
+		return err;
+	}
+
 #if LINUX_VERSION_CODE < KERNEL_VERSION(3,13,0) && RHEL_MAJOR < 7
 	err = genl_register_family_with_ops(&ipoe_nl_family, ipoe_nl_ops, ARRAY_SIZE(ipoe_nl_ops));
 #elif LINUX_VERSION_CODE < KERNEL_VERSION(4,10,0)
@@ -1945,6 +2354,8 @@ static int __init ipoe_init(void)
 #endif
 	if (err < 0) {
 		printk(KERN_INFO "ipoe: can't register netlink interface\n");
+		rtnl_link_unregister(&ipoe_link_ops);
+		unregister_netdevice_notifier(&ipoe_netdev_notifier);
 		return err;
 	}
 
@@ -1953,6 +2364,8 @@ static int __init ipoe_init(void)
 	if (err < 0) {
 		printk(KERN_INFO "ipoe: can't register netlink multicast group\n");
 		genl_unregister_family(&ipoe_nl_family);
+		rtnl_link_unregister(&ipoe_link_ops);
+		unregister_netdevice_notifier(&ipoe_netdev_notifier);
 		return err;
 	}
 #endif
@@ -1972,6 +2385,10 @@ static void __exit ipoe_fini(void)
 #endif
 	genl_unregister_family(&ipoe_nl_family);
 
+	/* takes down whatever sessions are left through ipoe_dellink() and
+	 * keeps rtnetlink from starting another one behind our back */
+	rtnl_link_unregister(&ipoe_link_ops);
+
 	down(&ipoe_wlock);
 	up(&ipoe_wlock);
 
@@ -1990,15 +2407,24 @@ static void __exit ipoe_fini(void)
 	}
 	rtnl_unlock();
 
+	unregister_netdevice_notifier(&ipoe_netdev_notifier);
+
 	synchronize_net();
 
-	flush_work(&ipoe_queue_work);
-	skb_queue_purge(&ipoe_queue);
+	/* Stop the timer first so it cannot re-queue work onto unmapped text
+	 * after the work item has been flushed. */
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6,2,0)
-	del_timer(&ipoe_timer_u);
+	del_timer_sync(&ipoe_timer_u);
 #else
-	timer_delete(&ipoe_timer_u);
+	timer_delete_sync(&ipoe_timer_u);
 #endif
+	cancel_work_sync(&ipoe_queue_work);
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,2,0)
+	del_timer_sync(&ipoe_timer_u);
+#else
+	timer_delete_sync(&ipoe_timer_u);
+#endif
+	skb_queue_purge(&ipoe_queue);
 
 	for (i = 0; i <= IPOE_HASH_BITS; i++)
 		rcu_assign_pointer(ipoe_list[i].next, &ipoe_list[i]);
@@ -2009,8 +2435,7 @@ static void __exit ipoe_fini(void)
 		ses = list_entry(ipoe_list2.next, typeof(*ses), entry2);
 		list_del(&ses->entry2);
 
-		if (ses->link_dev)
-			dev_put(ses->link_dev);
+		ipoe_link_dev_clear(ses);
 
 		unregister_netdev(ses->dev);
 	}

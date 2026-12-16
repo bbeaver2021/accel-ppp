@@ -62,12 +62,57 @@ static spinlock_t seq_lock;
 static long long unsigned seq;
 static struct timespec seq_ts;
 
-struct ap_session_stat __export ap_session_stat;
+static struct ap_session_stat ap_session_stat;
 
 static void (*shutdown_cb)(void);
 
 static void generate_sessionid(struct ap_session *ses);
 static void save_seq(void);
+
+void __export ap_session_stat_get(struct ap_session_stat *stat)
+{
+	stat->starting = __atomic_load_n(&ap_session_stat.starting, __ATOMIC_RELAXED);
+	stat->active = __atomic_load_n(&ap_session_stat.active, __ATOMIC_RELAXED);
+	stat->finishing = __atomic_load_n(&ap_session_stat.finishing, __ATOMIC_RELAXED);
+}
+
+unsigned int __export ap_session_stat_starting(void)
+{
+	return __atomic_load_n(&ap_session_stat.starting, __ATOMIC_RELAXED);
+}
+
+unsigned int __export ap_session_stat_active(void)
+{
+	return __atomic_load_n(&ap_session_stat.active, __ATOMIC_RELAXED);
+}
+
+unsigned int __export ap_session_stat_finishing(void)
+{
+	return __atomic_load_n(&ap_session_stat.finishing, __ATOMIC_RELAXED);
+}
+
+static void ap_session_stat_inc(unsigned int *stat)
+{
+	__atomic_add_fetch(stat, 1, __ATOMIC_RELAXED);
+}
+
+static void ap_session_stat_dec(unsigned int *stat)
+{
+	__atomic_sub_fetch(stat, 1, __ATOMIC_RELAXED);
+}
+
+static void ap_session_stat_move(unsigned int *from, unsigned int *to)
+{
+	ap_session_stat_dec(from);
+	ap_session_stat_inc(to);
+}
+
+static int ap_session_stat_idle(void)
+{
+	return !ap_session_stat_starting()
+	    && !ap_session_stat_active()
+	    && !ap_session_stat_finishing();
+}
 
 void __export ap_session_init(struct ap_session *ses)
 {
@@ -113,7 +158,7 @@ int __export ap_session_starting(struct ap_session *ses)
 		ses->state = AP_STATE_STARTING;
 	}
 
-	__sync_add_and_fetch(&ap_session_stat.starting, 1);
+	ap_session_stat_inc(&ap_session_stat.starting);
 
 	pthread_rwlock_wrlock(&ses_lock);
 	list_add_tail(&ses->entry, &ses_list);
@@ -156,8 +201,7 @@ void __export ap_session_activate(struct ap_session *ses)
 		return;
 
 	ses->state = AP_STATE_ACTIVE;
-	__sync_sub_and_fetch(&ap_session_stat.starting, 1);
-	__sync_add_and_fetch(&ap_session_stat.active, 1);
+	ap_session_stat_move(&ap_session_stat.starting, &ap_session_stat.active);
 
 	if (!ses->session_timeout && conf_session_timeout)
 		ses->session_timeout = conf_session_timeout;
@@ -186,7 +230,6 @@ void __export ap_session_finished(struct ap_session *ses)
 
 	if (!ses->down) {
 		ap_session_ifdown(ses);
-		ap_session_read_stats(ses, NULL);
 
 		triton_event_fire(EV_SES_FINISHING, ses);
 	}
@@ -199,14 +242,14 @@ void __export ap_session_finished(struct ap_session *ses)
 
 	switch (ses->state) {
 		case AP_STATE_ACTIVE:
-			__sync_sub_and_fetch(&ap_session_stat.active, 1);
+			ap_session_stat_dec(&ap_session_stat.active);
 			break;
 		case AP_STATE_RESTORE:
 		case AP_STATE_STARTING:
-			__sync_sub_and_fetch(&ap_session_stat.starting, 1);
+			ap_session_stat_dec(&ap_session_stat.starting);
 			break;
 		case AP_STATE_FINISHING:
-			__sync_sub_and_fetch(&ap_session_stat.finishing, 1);
+			ap_session_stat_dec(&ap_session_stat.finishing);
 			break;
 	}
 
@@ -223,8 +266,12 @@ void __export ap_session_finished(struct ap_session *ses)
 	triton_event_fire(EV_SES_FINISHED, ses);
 	ses->ctrl->finished(ses);
 
-	if (ses->wakeup)
-		triton_context_wakeup(ses->wakeup);
+	if (ses->wakeup) {
+		struct triton_context_t *wakeup = ses->wakeup;
+
+		ses->wakeup = NULL;
+		triton_context_wakeup(wakeup);
+	}
 
 	if (ses->username) {
 		_free(ses->username);
@@ -267,7 +314,7 @@ void __export ap_session_finished(struct ap_session *ses)
 		ses->backup->storage->free(ses->backup);
 #endif
 
-	if (ap_shutdown && !ap_session_stat.starting && !ap_session_stat.active && !ap_session_stat.finishing) {
+	if (ap_shutdown && ap_session_stat_idle()) {
 		if (shutdown_cb)
 			shutdown_cb();
 		else
@@ -300,19 +347,18 @@ void __export ap_session_terminate(struct ap_session *ses, int cause, int hard)
 	}
 
 	if (ses->state == AP_STATE_ACTIVE)
-		__sync_sub_and_fetch(&ap_session_stat.active, 1);
+		ap_session_stat_move(&ap_session_stat.active, &ap_session_stat.finishing);
 	else
-		__sync_sub_and_fetch(&ap_session_stat.starting, 1);
+		ap_session_stat_move(&ap_session_stat.starting, &ap_session_stat.finishing);
 
-	__sync_add_and_fetch(&ap_session_stat.finishing, 1);
 	ses->terminating = 1;
 	ses->state = AP_STATE_FINISHING;
 
 	log_ppp_debug("terminate\n");
+	ap_session_read_stats(ses, NULL);
 
 	if (ses->ctrl->terminate(ses, hard)) {
 		ap_session_ifdown(ses);
-		ap_session_read_stats(ses, NULL);
 
 		triton_event_fire(EV_SES_FINISHING, ses);
 
@@ -334,7 +380,7 @@ int ap_shutdown_soft(void (*cb)(void), int term)
 
 	pthread_rwlock_rdlock(&ses_lock);
 
-	if (!ap_session_stat.starting && !ap_session_stat.active && !ap_session_stat.finishing) {
+	if (ap_session_stat_idle()) {
 		pthread_rwlock_unlock(&ses_lock);
 		if (shutdown_cb)
 			shutdown_cb();
@@ -389,6 +435,8 @@ static void generate_sessionid(struct ap_session *ses)
 int __export ap_session_read_stats(struct ap_session *ses, struct rtnl_link_stats64 *stats)
 {
 	struct rtnl_link_stats64 lstats;
+	struct ap_net *saved_net = net;
+	int r;
 
 	if (ses->ifindex == -1)
 		return -1;
@@ -396,7 +444,16 @@ int __export ap_session_read_stats(struct ap_session *ses, struct rtnl_link_stat
 	if (!stats)
 		stats = &lstats;
 
-	if (iplink_get_stats(ses->ifindex, stats)) {
+	/* ses->ifindex is only valid inside the session's own network
+	 * namespace, so query it through ses->net rather than the thread-local
+	 * net. Within the session's context the two are the same, but callers
+	 * such as the CLI run on an arbitrary triton thread where net may be
+	 * NULL (never set) or still point at another session's namespace. */
+	net = ses->net;
+	r = iplink_get_stats(ses->ifindex, stats);
+	net = saved_net;
+
+	if (r) {
 		log_ppp_warn("failed to get interface statistics\n");
 		return -1;
 	}
@@ -419,42 +476,56 @@ int __export ap_session_read_stats(struct ap_session *ses, struct rtnl_link_stat
 
 static void __terminate_sec(struct ap_session *ses)
 {
+	ap_session_ifdown(ses);
 	ap_session_terminate(ses, TERM_NAS_REQUEST, 0);
 }
 
 int __export ap_session_set_username(struct ap_session *s, char *username)
 {
 	struct ap_session *ses;
-	int wait = 0;
+	int found;
 
-	pthread_rwlock_wrlock(&ses_lock);
-	if (conf_single_session >= 0) {
-		list_for_each_entry(ses, &ses_list, entry) {
-			if (ses->username && ses->terminate_cause != TERM_AUTH_ERROR && !(conf_single_session_ignore_case == 1 ? strcasecmp(ses->username, username) : strcmp(ses->username, username))) {
-				if (conf_single_session == 0) {
-					pthread_rwlock_unlock(&ses_lock);
-					log_ppp_info1("%s: second session denied\n", username);
-					_free(username);
-					return -1;
-				} else {
-					if (!ses->wakeup) {
-						ses->wakeup = s->ctrl->ctx;
-						wait = 1;
-					}
-					ap_session_ifdown(ses);
-					triton_context_call(ses->ctrl->ctx, (triton_event_func)__terminate_sec, ses);
-					continue;
-				}
-			}
-		}
+	if (conf_single_session < 0) {
+		s->username = username;
+		return 0;
 	}
-	s->username = username;
-	pthread_rwlock_unlock(&ses_lock);
 
-	if (wait)
+	/* Replace at most one conflicting session per sleep so multiple
+	 * finish paths cannot double-queue the same wakeup context. */
+	for (;;) {
+		found = 0;
+
+		pthread_rwlock_wrlock(&ses_lock);
+		list_for_each_entry(ses, &ses_list, entry) {
+			if (!ses->username || ses->terminate_cause == TERM_AUTH_ERROR)
+				continue;
+			if (conf_single_session_ignore_case == 1 ?
+			    strcasecmp(ses->username, username) :
+			    strcmp(ses->username, username))
+				continue;
+
+			if (conf_single_session == 0) {
+				pthread_rwlock_unlock(&ses_lock);
+				log_ppp_info1("%s: second session denied\n", username);
+				_free(username);
+				return -1;
+			}
+
+			if (!ses->wakeup)
+				ses->wakeup = s->ctrl->ctx;
+			found = 1;
+			triton_context_call(ses->ctrl->ctx, (triton_event_func)__terminate_sec, ses);
+			break;
+		}
+		if (!found)
+			s->username = username;
+		pthread_rwlock_unlock(&ses_lock);
+
+		if (!found)
+			return 0;
+
 		triton_context_schedule();
-
-	return 0;
+	}
 }
 
 int __export ap_check_username(const char *username)

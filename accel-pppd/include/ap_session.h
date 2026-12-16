@@ -41,6 +41,7 @@
 struct ap_session;
 struct backup_data;
 struct rtnl_link_stats;
+struct ipv6_dns_t;
 
 struct ap_ctrl {
 	struct triton_context_t *ctx;
@@ -85,6 +86,11 @@ struct ap_session
 	struct ipv4db_item_t *ipv4;
 	struct ipv6db_item_t *ipv6;
 	struct ipv6db_prefix_t *ipv6_dp;
+	/* Per session IPv6 DNS servers, NULL when none were assigned and the
+	   globally configured ones ([ipv6-dns]) should be advertised instead.
+	   Owned by whoever sets it, currently the radius module from the
+	   DNS-Server-IPv6-Address attribute (RFC 6911) */
+	struct ipv6_dns_t *ipv6_dns;
 	char *ipv4_pool_name;
 	char *ipv6_pool_name;
 	char *dpv6_pool_name;
@@ -136,9 +142,13 @@ extern int ap_shutdown;
 extern int sock_fd;
 extern int sock6_fd;
 extern int urandom_fd;
-extern struct ap_session_stat ap_session_stat;
 extern int conf_max_sessions;
 extern int conf_max_starting;
+
+void ap_session_stat_get(struct ap_session_stat *stat);
+unsigned int ap_session_stat_starting(void);
+unsigned int ap_session_stat_active(void);
+unsigned int ap_session_stat_finishing(void);
 
 void ap_session_init(struct ap_session *ses);
 void ap_session_set_ifindex(struct ap_session *ses);

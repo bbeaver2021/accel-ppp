@@ -7,7 +7,7 @@
 #include <stdio.h>
 #include <arpa/inet.h>
 
-#include "crypto.h"
+#include <openssl/md5.h>
 
 #include "log.h"
 #include "events.h"
@@ -36,7 +36,7 @@ static int conf_timeout = 5;
 static int conf_interval = 0;
 static int conf_max_failure = 3;
 static int conf_any_login = 0;
-static const char *conf_challenge_name = "accel-ppp";
+static char *conf_challenge_name;
 
 struct chap_hdr {
 	uint16_t proto;
@@ -73,7 +73,6 @@ struct chap_auth_data {
 	struct triton_timer_t interval;
 	int failure;
 	char *name;
-	char *mschap_error;
 	unsigned int started:1;
 };
 
@@ -300,6 +299,16 @@ static void chap_recv_response(struct chap_auth_data *ad, struct chap_hdr *hdr)
 	if (ad->timeout.tpd)
 		triton_timer_del(&ad->timeout);
 
+	if (ntohs(msg->hdr.len) < sizeof(*msg) - 2) {
+		log_ppp_warn("chap-md5: short response received\n");
+		chap_send_failure(ad);
+		if (ad->started)
+			ap_session_terminate(&ad->ppp->ses, TERM_USER_ERROR, 0);
+		else
+			ppp_auth_failed(ad->ppp, NULL);
+		return;
+	}
+
 	if (conf_ppp_verbose) {
 		log_ppp_info2("recv [CHAP Response id=%x <", msg->hdr.id);
 		print_buf(msg->val, msg->val_size);
@@ -489,8 +498,9 @@ static void load_config(void)
 		conf_any_login = atoi(opt);
 
 	opt = conf_get_opt("auth", "challenge-name");
-	if (opt)
-		conf_challenge_name = opt;
+	if (conf_challenge_name)
+		_free(conf_challenge_name);
+	conf_challenge_name = _strdup(opt ? opt : "accel-ppp");
 }
 
 static void auth_chap_md5_init()

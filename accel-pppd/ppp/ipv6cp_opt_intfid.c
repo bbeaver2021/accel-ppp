@@ -1,6 +1,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <endian.h>
 #include <fcntl.h>
 #include <string.h>
 #include <errno.h>
@@ -25,9 +26,16 @@
 
 static int conf_check_exists;
 static int conf_intf_id = INTF_ID_FIXED;
-static uint64_t conf_intf_id_val = 1;
+/* Fixed intf-id values are stored in network byte order: the rest of
+ * the code (build_ip6_addr(), ifcfg.c, nd.c, ...) copies them into the
+ * low 8 bytes of the IPv6 address as-is, and parse_intfid() already
+ * produces network byte order. The old host-order defaults (1 and 2)
+ * therefore yielded ::100:0:0:0 / ::200:0:0:0 instead of ::1 / ::2 on
+ * little-endian hosts. Defaults are assigned in init() because
+ * htobe64() is not a constant expression on all libcs (e.g. musl). */
+static uint64_t conf_intf_id_val;
 static int conf_peer_intf_id = INTF_ID_FIXED;
-static uint64_t conf_peer_intf_id_val = 2;
+static uint64_t conf_peer_intf_id_val;
 static int conf_accept_peer_intf_id;
 
 static struct ipv6cp_option_t *ipaddr_init(struct ppp_ipv6cp_t *ipv6cp);
@@ -170,6 +178,8 @@ static uint64_t generate_peer_intf_id(struct ppp_t *ppp)
 		uint16_t addr16[4];
 	} u;
 
+	u.intf_id = 0;
+
 	switch (conf_peer_intf_id) {
 		case INTF_ID_FIXED:
 			return conf_peer_intf_id_val;
@@ -276,12 +286,16 @@ static void ipaddr_print(void (*print)(const char *fmt,...), struct ipv6cp_optio
 {
 	struct ipaddr_option_t *ipaddr_opt = container_of(opt, typeof(*ipaddr_opt), opt);
 	struct ipv6cp_opt64_t *opt64 = (struct ipv6cp_opt64_t *)ptr;
-	struct in6_addr a;
+	struct in6_addr a = {};
+	uint64_t intf_id;
 
-	if (ptr)
-		*(uint64_t *)(a.s6_addr + 8) = opt64->val;
+	if (ptr && opt64->hdr.len >= sizeof(*opt64))
+		intf_id = opt64->val;
+	else if (!ptr && ipaddr_opt->ppp->ses.ipv6)
+		intf_id = ipaddr_opt->ppp->ses.ipv6->intf_id;
 	else
-		*(uint64_t *)(a.s6_addr + 8) = ipaddr_opt->ppp->ses.ipv6->intf_id;
+		intf_id = 0;
+	memcpy(a.s6_addr + 8, &intf_id, sizeof(intf_id));
 
 	print("<addr %x:%x:%x:%x>", ntohs(a.s6_addr16[4]), ntohs(a.s6_addr16[5]), ntohs(a.s6_addr16[6]), ntohs(a.s6_addr16[7]));
 }
@@ -354,6 +368,11 @@ static void load_config(void)
 
 static void init()
 {
+	/* network byte order, so the resulting addresses are ::1 and ::2
+	 * regardless of host endianness */
+	conf_intf_id_val = htobe64(1);
+	conf_peer_intf_id_val = htobe64(2);
+
 	if (sock6_fd < 0)
 		return;
 
@@ -363,4 +382,3 @@ static void init()
 }
 
 DEFINE_INIT(5, init);
-

@@ -10,6 +10,7 @@
 #include "ppp_ccp.h"
 #include "log.h"
 #include "events.h"
+#include "utils.h"
 
 #include "memdebug.h"
 
@@ -106,7 +107,7 @@ static int setup_mppe_key(int fd, int transmit, uint8_t *key)
 	memset(buf, 0, sizeof(buf));
 	buf[0] = CI_MPPE;
 	buf[1] = 6;
-	*(uint32_t*)(buf + 2) = htonl(MPPE_S | MPPE_H);
+	u_write_be32(buf + 2, MPPE_S | MPPE_H);
 	if (key)
 		memcpy(buf + 6, key, 16);
 
@@ -269,13 +270,12 @@ static void mppe_print(void (*print)(const char *fmt,...),struct ccp_option_t *o
 	struct ccp_opt32_t *opt32 = (struct ccp_opt32_t *)ptr;
 	uint32_t bits;
 
-	if (ptr)
+	if (ptr && opt32->hdr.len >= sizeof(*opt32))
 		bits = ntohl(opt32->val);
+	else if (!ptr && mppe_opt->mppe)
+		bits = MPPE_S | MPPE_H;
 	else
-		if (mppe_opt->mppe)
-			bits = MPPE_S | MPPE_H;
-		else
-			bits = 0;
+		bits = 0;
 
 	print("<mppe %sH %sM %sS %sL %sD %sC>",
 		(bits & MPPE_H) ? "+" : "-",

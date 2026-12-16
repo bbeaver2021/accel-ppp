@@ -11,13 +11,12 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
+
 #include "log.h"
 #include "triton.h"
 #include "events.h"
 #include "cli.h"
 #include "utils.h"
-
-#include "crypto.h"
 
 #include "radius_p.h"
 
@@ -93,29 +92,53 @@ struct rad_server_t *rad_server_get2(int type, in_addr_t addr, int port)
 	return __rad_server_get(type, NULL, addr, port);
 }
 
-void rad_server_put(struct rad_server_t *s, int type)
+struct rad_server_t *rad_server_put(struct rad_server_t *s, int type)
 {
+	int do_close = 0;
+	int do_free = 0;
+
 	__sync_sub_and_fetch(&s->client_cnt[type], 1);
 
 	if ((s->need_free || s->need_close) && !s->client_cnt[0] && !s->client_cnt[1]) {
-		if (s->need_close)
+		if (s->need_close) {
+			do_close = 1;
 			triton_context_call(&s->ctx, (triton_event_func)serv_ctx_close, &s->ctx);
-		else
+		} else {
+			do_free = 1;
 			__free_server(s);
-	}
+		}
+	} 
+
+	return (do_free || do_close) ? NULL : s;
 }
 
-static void req_wakeup(struct rad_req_t *req)
+char *rad_server_secret_dup(struct rad_server_t *s)
 {
+	char *secret;
+
+	pthread_mutex_lock(&s->lock);
+	secret = _strdup(s->secret);
+	pthread_mutex_unlock(&s->lock);
+
+	return secret;
+}
+
+static void req_wakeup(void *arg)
+{
+	struct rad_req_t *req = arg;
 	struct timespec ts;
+
+	req->wakeup.func = NULL;
 
 	if (!req->rpd)
 	    log_switch(triton_context_self(), NULL);
 
 	log_ppp_debug("radius(%i): wakeup %p %i\n", req->serv->id, req, req->active);
 
-	if (!req->active)
+	if (!req->active) {
+		req->send(req, -1);
 		return;
+	}
 
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 
@@ -133,44 +156,55 @@ static void req_wakeup(struct rad_req_t *req)
 	}
 	pthread_mutex_unlock(&req->serv->lock);
 
-	req->send(req, 1);
-}
+	if (req->send(req, 1) == -2) {
+		/* socket setup failed: release the slot taken in
+		 * rad_server_req_exit() and drive the failover path,
+		 * otherwise the server's req_cnt leaks and the request
+		 * is orphaned */
+		req->active = 0;
+		pthread_mutex_lock(&req->serv->lock);
+		req->serv->req_cnt--;
+		pthread_mutex_unlock(&req->serv->lock);
 
-static void req_wakeup_failed(struct rad_req_t *req)
-{
-	if (!req->rpd)
-	    log_switch(triton_context_self(), NULL);
+		rad_server_fail(req->serv);
 
-	req->send(req, -1);
-}
-
-int rad_server_req_cancel(struct rad_req_t *req, int full)
-{
-	int r = 0;
-
-	pthread_mutex_lock(&req->serv->lock);
-	if (req->entry.next) {
-		list_del(&req->entry);
-		req->serv->queue_cnt--;
-		r = 1;
+		req->send(req, -1);
 	}
-	pthread_mutex_unlock(&req->serv->lock);
+}
 
-	triton_cancel_call(req->rpd ? req->rpd->ses->ctrl->ctx : NULL, (triton_event_func)req_wakeup);
+/* Called with the server lock held. A failed server retries queued requests
+ * without reserving slots. An unlimited server drains both priority queues. */
+static void wake_queued_requests(struct rad_server_t *s, int failed)
+{
+	struct rad_req_t *req;
+	int prio;
 
-	if (!full)
-		return r;
+	for (prio = 0; prio < 2; prio++) {
+		while (!list_empty(&s->req_queue[prio])) {
+			if (!failed && s->req_limit && s->req_cnt >= s->req_limit)
+				return;
 
-	if (req->active)
-		rad_server_req_exit(req);
+			req = list_first_entry(&s->req_queue[prio], struct rad_req_t, entry);
+			list_del(&req->entry);
+			s->queue_cnt--;
+			if (!failed) {
+				s->req_cnt++;
+				req->active = 1;
+			}
+			triton_call_queue(req->rpd ? req->rpd->ses->ctrl->ctx : NULL, &req->wakeup);
+		}
+	}
+}
+
+void rad_server_req_cancel(struct rad_req_t *req)
+{
+	rad_server_req_exit(req);
 
 	if (req->timeout.tpd)
 		triton_timer_del(&req->timeout);
 
 	if (req->hnd.tpd)
 		triton_md_unregister_handler(&req->hnd, 0);
-
-	return r;
 }
 
 int rad_server_req_enter(struct rad_req_t *req)
@@ -206,6 +240,8 @@ int rad_server_req_enter(struct rad_req_t *req)
 
 	if (req->serv->req_cnt >= req->serv->req_limit) {
 		if (req->send) {
+			req->wakeup.func = req_wakeup;
+			req->wakeup.arg = req;
 			list_add_tail(&req->entry, &req->serv->req_queue[req->prio]);
 			req->serv->queue_cnt++;
 			log_ppp_debug("radius(%i): queue %p\n", req->serv->id, req);
@@ -249,43 +285,44 @@ void rad_server_req_exit(struct rad_req_t *req)
 {
 	struct rad_server_t *serv = req->serv;
 
-	if (!req->serv->req_limit)
-		return;
+	pthread_mutex_lock(&serv->lock);
+	if (req->entry.next) {
+		list_del(&req->entry);
+		serv->queue_cnt--;
+	} else if (req->wakeup.func) {
+		/* A reply can beat the wakeup for an already dequeued retry. */
+		triton_call_cancel(req->rpd ? req->rpd->ses->ctrl->ctx : NULL, &req->wakeup);
+	}
+	req->wakeup.func = NULL;
 
-	assert(req->active);
+	if (!req->active) {
+		pthread_mutex_unlock(&serv->lock);
+		return;
+	}
 
 	req->active = 0;
-
-	pthread_mutex_lock(&serv->lock);
 	serv->req_cnt--;
 	log_ppp_debug("radius(%i): req_exit %i\n", serv->id, serv->req_cnt);
 	assert(serv->req_cnt >= 0);
-	if (serv->req_cnt < serv->req_limit) {
-		struct list_head *list = NULL;
-		if (!list_empty(&serv->req_queue[0]))
-			list = &serv->req_queue[0];
-		else if (!list_empty(&serv->req_queue[1]))
-			list = &serv->req_queue[1];
-
-		if (list) {
-			struct rad_req_t *r = list_entry(list->next, typeof(*r), entry);
-			log_ppp_debug("radius(%i): wakeup %p\n", serv->id, r);
-			list_del(&r->entry);
-			serv->queue_cnt--;
-			serv->req_cnt++;
-			r->active = 1;
-			triton_context_call(r->rpd ? r->rpd->ses->ctrl->ctx : NULL, (triton_event_func)req_wakeup, r);
-		}
-	}
+	wake_queued_requests(serv, 0);
 	pthread_mutex_unlock(&serv->lock);
 }
 
 int rad_server_realloc(struct rad_req_t *req)
 {
 	struct rad_server_t *s = __rad_server_get(req->type, req->serv, 0, 0);
+	char *secret;
 
 	if (!s)
 		return -1;
+
+	secret = rad_server_secret_dup(s);
+	if (!secret) {
+		rad_server_put(s, req->type);
+		return -1;
+	}
+	_free(req->pack->secret);
+	req->pack->secret = (uint8_t *)secret;
 
 	if (req->serv)
 		rad_server_put(req->serv, req->type);
@@ -312,7 +349,6 @@ int rad_server_realloc(struct rad_req_t *req)
 
 void rad_server_fail(struct rad_server_t *s)
 {
-	struct rad_req_t *r;
 	struct timespec ts;
 
 	clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -325,20 +361,8 @@ void rad_server_fail(struct rad_server_t *s)
 		log_warn("radius: server(%i) not responding\n", s->id);
 	}
 
-	while (!list_empty(&s->req_queue[0])) {
-		r = list_entry(s->req_queue[0].next, typeof(*r), entry);
-		list_del(&r->entry);
-		triton_context_call(r->rpd ? r->rpd->ses->ctrl->ctx : NULL, (triton_event_func)req_wakeup_failed, r);
-	}
-
-	while (!list_empty(&s->req_queue[1])) {
-		r = list_entry(s->req_queue[1].next, typeof(*r), entry);
-		list_del(&r->entry);
-		triton_context_call(r->rpd ? r->rpd->ses->ctrl->ctx : NULL, (triton_event_func)req_wakeup_failed, r);
-	}
-
-	s->queue_cnt = 0;
-	s->stat_fail_cnt++;
+	wake_queued_requests(s, 1);
+	rad_server_stat_fail(s);
 
 	pthread_mutex_unlock(&s->lock);
 }
@@ -358,19 +382,63 @@ void rad_server_reply(struct rad_server_t *s)
 	s->timeout_cnt = 0;
 }
 
-static int req_set_RA(struct rad_req_t *req, const char *secret)
+void rad_server_stat_fail(struct rad_server_t *s)
 {
-	MD5_CTX ctx;
+	__atomic_add_fetch(&s->stat.fail_cnt, 1, __ATOMIC_RELAXED);
+}
 
-	if (rad_packet_build(req->pack, req->RA))
-		return -1;
+void rad_server_stat_auth_sent(struct rad_server_t *s)
+{
+	__atomic_add_fetch(&s->stat.auth_sent, 1, __ATOMIC_RELAXED);
+}
 
-	MD5_Init(&ctx);
-	MD5_Update(&ctx, req->pack->buf, req->pack->len);
-	MD5_Update(&ctx, secret, strlen(secret));
-	MD5_Final(req->pack->buf + 4, &ctx);
+void rad_server_stat_auth_lost(struct rad_server_t *s)
+{
+	__atomic_add_fetch(&s->stat.auth_lost, 1, __ATOMIC_RELAXED);
+	stat_accm_add(s->stat.auth_lost_1m, 1);
+	stat_accm_add(s->stat.auth_lost_5m, 1);
+}
 
-	return 0;
+void rad_server_stat_auth_query(struct rad_server_t *s, unsigned int dt)
+{
+	stat_accm_add(s->stat.auth_query_1m, dt);
+	stat_accm_add(s->stat.auth_query_5m, dt);
+}
+
+void rad_server_stat_acct_sent(struct rad_server_t *s)
+{
+	__atomic_add_fetch(&s->stat.acct_sent, 1, __ATOMIC_RELAXED);
+}
+
+void rad_server_stat_acct_lost(struct rad_server_t *s)
+{
+	__atomic_add_fetch(&s->stat.acct_lost, 1, __ATOMIC_RELAXED);
+	stat_accm_add(s->stat.acct_lost_1m, 1);
+	stat_accm_add(s->stat.acct_lost_5m, 1);
+}
+
+void rad_server_stat_acct_query(struct rad_server_t *s, unsigned int dt)
+{
+	stat_accm_add(s->stat.acct_query_1m, dt);
+	stat_accm_add(s->stat.acct_query_5m, dt);
+}
+
+void rad_server_stat_interim_sent(struct rad_server_t *s)
+{
+	__atomic_add_fetch(&s->stat.interim_sent, 1, __ATOMIC_RELAXED);
+}
+
+void rad_server_stat_interim_lost(struct rad_server_t *s)
+{
+	__atomic_add_fetch(&s->stat.interim_lost, 1, __ATOMIC_RELAXED);
+	stat_accm_add(s->stat.interim_lost_1m, 1);
+	stat_accm_add(s->stat.interim_lost_5m, 1);
+}
+
+void rad_server_stat_interim_query(struct rad_server_t *s, unsigned int dt)
+{
+	stat_accm_add(s->stat.interim_query_1m, dt);
+	stat_accm_add(s->stat.interim_query_5m, dt);
 }
 
 static void acct_on_sent(struct rad_req_t *req, int res)
@@ -383,13 +451,14 @@ static void acct_on_sent(struct rad_req_t *req, int res)
 
 static void acct_on_recv(struct rad_req_t *req)
 {
-	struct rad_server_t *s = req->serv;
+	struct rad_server_t *s = rad_req_free(req);
 
-	rad_req_free(req);
+	if (!s)
+		return;
 
-	if (req->serv->starting) {
-		req->serv->starting = 0;
-		req->serv->acct_on = 1;
+	if (s->starting) {
+		s->starting = 0;
+		s->acct_on = 1;
 	} else
 		__free_server(s);
 }
@@ -397,12 +466,15 @@ static void acct_on_recv(struct rad_req_t *req)
 static void acct_on_timeout(struct triton_timer_t *t)
 {
 	struct rad_req_t *req = container_of(t, typeof(*req), timeout);
-	struct rad_server_t *s = req->serv;
 
 	log_switch(triton_context_self(), NULL);
 
 	if (req->try++ == conf_max_try) {
-		rad_req_free(req);
+		struct rad_server_t *s = rad_req_free(req);
+
+		if (!s)
+			return;
+
 		if (s->starting)
 			s->starting = 0;
 		else
@@ -416,6 +488,8 @@ static void acct_on_timeout(struct triton_timer_t *t)
 static void send_acct_on(struct rad_server_t *s)
 {
 	struct rad_req_t *req = rad_req_alloc_empty();
+	if (!req)
+		return;
 
 	log_switch(triton_context_self(), NULL);
 
@@ -450,10 +524,8 @@ static void send_acct_on(struct rad_server_t *s)
 		if (rad_packet_add_ipaddr(req->pack, NULL, "NAS-IP-Address", conf_nas_ip_address))
 			goto out_err;
 
-	if (req_set_RA(req, s->secret))
+	if (__rad_req_send(req, 0))
 		goto out_err;
-
-	__rad_req_send(req, 0);
 
 	triton_timer_add(&s->ctx, &req->timeout, 0);
 
@@ -483,10 +555,66 @@ static void serv_ctx_close(struct triton_context_t *ctx)
 	}
 }
 
+struct rad_server_stat_snapshot_t {
+	int req_cnt;
+	int queue_cnt;
+	unsigned long auth_sent;
+	unsigned long auth_lost;
+	unsigned long auth_lost_1m;
+	unsigned long auth_lost_5m;
+	unsigned long auth_query_1m;
+	unsigned long auth_query_5m;
+	unsigned long acct_sent;
+	unsigned long acct_lost;
+	unsigned long acct_lost_1m;
+	unsigned long acct_lost_5m;
+	unsigned long acct_query_1m;
+	unsigned long acct_query_5m;
+	unsigned long interim_sent;
+	unsigned long interim_lost;
+	unsigned long interim_lost_1m;
+	unsigned long interim_lost_5m;
+	unsigned long interim_query_1m;
+	unsigned long interim_query_5m;
+	unsigned long fail_cnt;
+};
+
+static void rad_server_stat_get(struct rad_server_t *s, struct rad_server_stat_snapshot_t *stat)
+{
+	pthread_mutex_lock(&s->lock);
+	stat->req_cnt = s->req_cnt;
+	stat->queue_cnt = s->queue_cnt;
+	pthread_mutex_unlock(&s->lock);
+
+	stat->auth_sent = __atomic_load_n(&s->stat.auth_sent, __ATOMIC_RELAXED);
+	stat->auth_lost = __atomic_load_n(&s->stat.auth_lost, __ATOMIC_RELAXED);
+	stat->auth_lost_1m = stat_accm_get_cnt(s->stat.auth_lost_1m);
+	stat->auth_lost_5m = stat_accm_get_cnt(s->stat.auth_lost_5m);
+	stat->auth_query_1m = stat_accm_get_avg(s->stat.auth_query_1m);
+	stat->auth_query_5m = stat_accm_get_avg(s->stat.auth_query_5m);
+
+	stat->acct_sent = __atomic_load_n(&s->stat.acct_sent, __ATOMIC_RELAXED);
+	stat->acct_lost = __atomic_load_n(&s->stat.acct_lost, __ATOMIC_RELAXED);
+	stat->acct_lost_1m = stat_accm_get_cnt(s->stat.acct_lost_1m);
+	stat->acct_lost_5m = stat_accm_get_cnt(s->stat.acct_lost_5m);
+	stat->acct_query_1m = stat_accm_get_avg(s->stat.acct_query_1m);
+	stat->acct_query_5m = stat_accm_get_avg(s->stat.acct_query_5m);
+
+	stat->interim_sent = __atomic_load_n(&s->stat.interim_sent, __ATOMIC_RELAXED);
+	stat->interim_lost = __atomic_load_n(&s->stat.interim_lost, __ATOMIC_RELAXED);
+	stat->interim_lost_1m = stat_accm_get_cnt(s->stat.interim_lost_1m);
+	stat->interim_lost_5m = stat_accm_get_cnt(s->stat.interim_lost_5m);
+	stat->interim_query_1m = stat_accm_get_avg(s->stat.interim_query_1m);
+	stat->interim_query_5m = stat_accm_get_avg(s->stat.interim_query_5m);
+
+	stat->fail_cnt = __atomic_load_n(&s->stat.fail_cnt, __ATOMIC_RELAXED);
+}
+
 static void show_stat(struct rad_server_t *s, void *client)
 {
 	char addr[INET6_ADDRSTRLEN];  // Sufficient size for both IPv4 and IPv6 addresses
 	struct timespec ts;
+	struct rad_server_stat_snapshot_t stat;
 
 	if (s->ipv4) {
 		u_inet_ntoa(s->addr, addr);
@@ -495,6 +623,7 @@ static void show_stat(struct rad_server_t *s, void *client)
 	}
 
 	clock_gettime(CLOCK_MONOTONIC, &ts);
+	rad_server_stat_get(s, &stat);
 
 	cli_sendv(client, "radius(%i, %s):\r\n", s->id, addr);
 
@@ -503,31 +632,31 @@ static void show_stat(struct rad_server_t *s, void *client)
 	else
 		cli_send(client, "  state: active\r\n");
 
-	cli_sendv(client, "  fail count: %lu\r\n", s->stat_fail_cnt);
+	cli_sendv(client, "  fail count: %lu\r\n", stat.fail_cnt);
 
-	cli_sendv(client, "  request count: %i\r\n", s->req_cnt);
-	cli_sendv(client, "  queue length: %i\r\n", s->queue_cnt);
+	cli_sendv(client, "  request count: %i\r\n", stat.req_cnt);
+	cli_sendv(client, "  queue length: %i\r\n", stat.queue_cnt);
 
 	if (s->auth_port) {
-		cli_sendv(client, "  auth sent: %lu\r\n", s->stat_auth_sent);
+		cli_sendv(client, "  auth sent: %lu\r\n", stat.auth_sent);
 		cli_sendv(client, "  auth lost(total/5m/1m): %lu/%lu/%lu\r\n",
-			s->stat_auth_lost, stat_accm_get_cnt(s->stat_auth_lost_5m), stat_accm_get_cnt(s->stat_auth_lost_1m));
+			stat.auth_lost, stat.auth_lost_5m, stat.auth_lost_1m);
 		cli_sendv(client, "  auth avg query time(5m/1m): %lu/%lu ms\r\n",
-			stat_accm_get_avg(s->stat_auth_query_5m), stat_accm_get_avg(s->stat_auth_query_1m));
+			stat.auth_query_5m, stat.auth_query_1m);
 	}
 
 	if (s->acct_port) {
-		cli_sendv(client, "  acct sent: %lu\r\n", s->stat_acct_sent);
+		cli_sendv(client, "  acct sent: %lu\r\n", stat.acct_sent);
 		cli_sendv(client, "  acct lost(total/5m/1m): %lu/%lu/%lu\r\n",
-			s->stat_acct_lost, stat_accm_get_cnt(s->stat_acct_lost_5m), stat_accm_get_cnt(s->stat_acct_lost_1m));
+			stat.acct_lost, stat.acct_lost_5m, stat.acct_lost_1m);
 		cli_sendv(client, "  acct avg query time(5m/1m): %lu/%lu ms\r\n",
-			stat_accm_get_avg(s->stat_acct_query_5m), stat_accm_get_avg(s->stat_acct_query_1m));
+			stat.acct_query_5m, stat.acct_query_1m);
 
-		cli_sendv(client, "  interim sent: %lu\r\n", s->stat_interim_sent);
+		cli_sendv(client, "  interim sent: %lu\r\n", stat.interim_sent);
 		cli_sendv(client, "  interim lost(total/5m/1m): %lu/%lu/%lu\r\n",
-			s->stat_interim_lost, stat_accm_get_cnt(s->stat_interim_lost_5m), stat_accm_get_cnt(s->stat_interim_lost_1m));
+			stat.interim_lost, stat.interim_lost_5m, stat.interim_lost_1m);
 		cli_sendv(client, "  interim avg query time(5m/1m): %lu/%lu ms\r\n",
-			stat_accm_get_avg(s->stat_interim_query_5m), stat_accm_get_avg(s->stat_interim_query_1m));
+			stat.interim_query_5m, stat.interim_query_1m);
 	}
 }
 
@@ -541,18 +670,34 @@ static int show_stat_exec(const char *cmd, char * const *fields, int fields_cnt,
 	return CLI_CMD_OK;
 }
 
+static void update_req_limit(struct rad_server_t *s, int limit)
+{
+	if (s->req_limit != limit) {
+		s->req_limit = limit;
+		wake_queued_requests(s, 0);
+	}
+}
+
 static void __add_server(struct rad_server_t *s)
 {
 	struct rad_server_t *s1;
+	char *old_secret;
 
 	list_for_each_entry(s1, &serv_list, entry) {
 		if (s1->addr == s->addr && s1->auth_port == s->auth_port && s1->acct_port == s->acct_port) {
 			s1->fail_timeout = s->fail_timeout;
-			s1->req_limit = s->req_limit;
 			s1->max_fail = s->max_fail;
 			s1->need_free = 0;
 			s1->bind_default = s->bind_default;
 			strcpy(s1->bind_device, s->bind_device);
+			/* adopt the freshly parsed secret so changes take effect on reload */
+			pthread_mutex_lock(&s1->lock);
+			update_req_limit(s1, s->req_limit);
+			old_secret = s1->secret;
+			s1->secret = s->secret;
+			s->secret = NULL;
+			pthread_mutex_unlock(&s1->lock);
+			_free(old_secret);
 			_free(s);
 			return;
 		}
@@ -565,20 +710,20 @@ static void __add_server(struct rad_server_t *s)
 	list_add_tail(&s->entry, &serv_list);
 	s->starting = conf_acct_on;
 
-	s->stat_auth_lost_1m = stat_accm_create(60);
-	s->stat_auth_lost_5m = stat_accm_create(5 * 60);
-	s->stat_auth_query_1m = stat_accm_create(60);
-	s->stat_auth_query_5m = stat_accm_create(5 * 60);
+	s->stat.auth_lost_1m = stat_accm_create(60);
+	s->stat.auth_lost_5m = stat_accm_create(5 * 60);
+	s->stat.auth_query_1m = stat_accm_create(60);
+	s->stat.auth_query_5m = stat_accm_create(5 * 60);
 
-	s->stat_acct_lost_1m = stat_accm_create(60);
-	s->stat_acct_lost_5m = stat_accm_create(5 * 60);
-	s->stat_acct_query_1m = stat_accm_create(60);
-	s->stat_acct_query_5m = stat_accm_create(5 * 60);
+	s->stat.acct_lost_1m = stat_accm_create(60);
+	s->stat.acct_lost_5m = stat_accm_create(5 * 60);
+	s->stat.acct_query_1m = stat_accm_create(60);
+	s->stat.acct_query_5m = stat_accm_create(5 * 60);
 
-	s->stat_interim_lost_1m = stat_accm_create(60);
-	s->stat_interim_lost_5m = stat_accm_create(5 * 60);
-	s->stat_interim_query_1m = stat_accm_create(60);
-	s->stat_interim_query_5m = stat_accm_create(5 * 60);
+	s->stat.interim_lost_1m = stat_accm_create(60);
+	s->stat.interim_lost_5m = stat_accm_create(5 * 60);
+	s->stat.interim_query_1m = stat_accm_create(60);
+	s->stat.interim_query_5m = stat_accm_create(5 * 60);
 
 	s->ctx.close = serv_ctx_close;
 
@@ -593,23 +738,24 @@ static void __free_server(struct rad_server_t *s)
 {
 	log_debug("radius: free(%i)\n", s->id);
 
-	stat_accm_free(s->stat_auth_lost_1m);
-	stat_accm_free(s->stat_auth_lost_5m);
-	stat_accm_free(s->stat_auth_query_1m);
-	stat_accm_free(s->stat_auth_query_5m);
+	stat_accm_free(s->stat.auth_lost_1m);
+	stat_accm_free(s->stat.auth_lost_5m);
+	stat_accm_free(s->stat.auth_query_1m);
+	stat_accm_free(s->stat.auth_query_5m);
 
-	stat_accm_free(s->stat_acct_lost_1m);
-	stat_accm_free(s->stat_acct_lost_5m);
-	stat_accm_free(s->stat_acct_query_1m);
-	stat_accm_free(s->stat_acct_query_5m);
+	stat_accm_free(s->stat.acct_lost_1m);
+	stat_accm_free(s->stat.acct_lost_5m);
+	stat_accm_free(s->stat.acct_query_1m);
+	stat_accm_free(s->stat.acct_query_5m);
 
-	stat_accm_free(s->stat_interim_lost_1m);
-	stat_accm_free(s->stat_interim_lost_5m);
-	stat_accm_free(s->stat_interim_query_1m);
-	stat_accm_free(s->stat_interim_query_5m);
+	stat_accm_free(s->stat.interim_lost_1m);
+	stat_accm_free(s->stat.interim_lost_5m);
+	stat_accm_free(s->stat.interim_query_1m);
+	stat_accm_free(s->stat.interim_query_5m);
 
 	triton_context_unregister(&s->ctx);
 
+	_free(s->secret);
 	_free(s);
 }
 
@@ -925,7 +1071,6 @@ static void load_config(void)
 	struct conf_sect_t *sect = conf_get_section("radius");
 	struct conf_option_t *opt;
 	struct rad_server_t *s;
-	struct rad_req_t *r;
 	struct list_head *pos, *n;
 	const char *opt1;
 
@@ -969,17 +1114,9 @@ static void load_config(void)
 		if (s->need_free) {
 			list_del(&s->entry);
 
-			while (!list_empty(&s->req_queue[0])) {
-				r = list_entry(s->req_queue[0].next, typeof(*r), entry);
-				list_del(&r->entry);
-				triton_context_call(r->rpd->ses->ctrl->ctx, (triton_event_func)req_wakeup, r);
-			}
-
-			while (!list_empty(&s->req_queue[1])) {
-				r = list_entry(s->req_queue[1].next, typeof(*r), entry);
-				list_del(&r->entry);
-				triton_context_call(r->rpd->ses->ctrl->ctx, (triton_event_func)req_wakeup, r);
-			}
+			pthread_mutex_lock(&s->lock);
+			wake_queued_requests(s, 1);
+			pthread_mutex_unlock(&s->lock);
 
 			if (!s->client_cnt[0] && !s->client_cnt[1]) {
 				if (s->acct_on)

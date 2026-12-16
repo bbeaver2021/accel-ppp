@@ -113,18 +113,28 @@ void dhcpv4_print_options(struct dhcpv4_packet *pack, void (*print)(const char *
 
 static void print_int(const struct dhcpv4_option *opt, int elem_size, void (*print)(const char *fmt, ...))
 {
-	if (opt->len == 2)
-		print("%i", ntohs(*(int16_t *)(opt->data)));
-	else
-		print("%i", ntohl(*(int32_t *)(opt->data)));
+	if (opt->len == 2) {
+		int16_t val;
+		memcpy(&val, opt->data, sizeof(val));
+		print("%i", ntohs(val));
+	} else {
+		int32_t val;
+		memcpy(&val, opt->data, sizeof(val));
+		print("%i", ntohl(val));
+	}
 }
 
 static void print_uint(const struct dhcpv4_option *opt, int elem_size, void (*print)(const char *fmt, ...))
 {
-	if (opt->len == 2)
-		print("%u", ntohs(*(uint16_t *)(opt->data)));
-	else
-		print("%u", ntohl(*(uint32_t *)(opt->data)));
+	if (opt->len == 2) {
+		uint16_t val;
+		memcpy(&val, opt->data, sizeof(val));
+		print("%u", ntohs(val));
+	} else {
+		uint32_t val;
+		memcpy(&val, opt->data, sizeof(val));
+		print("%u", ntohl(val));
+	}
 }
 
 static void print_ip(const struct dhcpv4_option *opt, int elem_size, void (*print)(const char *fmt, ...))
@@ -133,7 +143,8 @@ static void print_ip(const struct dhcpv4_option *opt, int elem_size, void (*prin
 	uint32_t ip;
 
 	for (i = 0; i < n; i++) {
-		ip = ntohl(*(uint32_t *)(opt->data + i*elem_size));
+		memcpy(&ip, opt->data + i*elem_size, sizeof(ip));
+		ip = ntohl(ip);
 
 		if (i)
 			print(",");
@@ -170,8 +181,10 @@ static void print_route(const struct dhcpv4_option *opt, int elem_size, void (*p
 	uint32_t ip, gw;
 
 	for (i = 0; i < n; i++) {
-		ip = ntohl(*(uint32_t *)(opt->data + i*8));
-		gw = ntohl(*(uint32_t *)(opt->data + i*8 + 4));
+		memcpy(&ip, opt->data + i*8, sizeof(ip));
+		memcpy(&gw, opt->data + i*8 + 4, sizeof(gw));
+		ip = ntohl(ip);
+		gw = ntohl(gw);
 
 		if (i)
 			print(",");
@@ -192,7 +205,10 @@ static void print_message_type(const struct dhcpv4_option *opt, int elem_size, v
 {
 	const char *msg_name[] = {"", "Discover", "Offer", "Request", "Decline", "Ack", "Nak", "Release", "Inform"};
 
-	print("%s", msg_name[opt->data[0]]);
+	if (opt->data[0] < sizeof(msg_name) / sizeof(msg_name[0]))
+		print("%s", msg_name[opt->data[0]]);
+	else
+		print("%u", opt->data[0]);
 }
 
 static void print_request_list(const struct dhcpv4_option *opt, int elem_size, void (*print)(const char *fmt, ...))
@@ -219,14 +235,19 @@ static void print_relay_agent(const struct dhcpv4_option *opt, int elem_size, vo
 	int type, len;
 
 	while (ptr < endptr) {
+		if (endptr - ptr < 2) {
+			print("invalid");
+			return;
+		}
+
 		if (ptr != opt->data)
 			print(" ");
 		type = *ptr++;
 		len = *ptr++;
-		/*if (ptr + len > endptr) {
+		if (endptr - ptr < len) {
 			print(" invalid");
 			return;
-		}*/
+		}
 		if (type == 1)
 			print("{Agent-Circuit-ID ");
 		else if (type == 2)
@@ -252,7 +273,9 @@ static void print_classless_route(const struct dhcpv4_option *opt, int elem_size
 {
 	const uint8_t *ptr = opt->data;
 	const uint8_t *endptr = ptr + opt->len;
-	int mask, i, mask1 = 0;
+	unsigned int prefix_len, i;
+	int mask;
+	uint32_t mask1;
 	uint32_t ip;
 	uint32_t gw;
 
@@ -261,20 +284,23 @@ static void print_classless_route(const struct dhcpv4_option *opt, int elem_size
 			print(",");
 
 		mask = *ptr++;
-		ip = ntohl(*(uint32_t *)ptr);
-		for (i = 0; i < mask; i++)
-			mask1 |= (1 << (32 - i));
+		if (mask > 32)
+			return;
+
+		prefix_len = (mask + 7) / 8;
+		if ((size_t)(endptr - ptr) < prefix_len + sizeof(gw))
+			return;
+
+		ip = 0;
+		for (i = 0; i < prefix_len; i++)
+			ip |= (uint32_t)ptr[i] << (24 - i * 8);
+		mask1 = mask ? UINT32_MAX << (32 - mask) : 0;
 		ip &= mask1;
-		if (mask <= 8)
-			ptr++;
-		else if (mask <= 16)
-			ptr += 2;
-		else if (mask <= 24)
-			ptr += 3;
-		else
-			ptr += 4;
-		gw = ntohl(*(uint32_t *)ptr);
-		ptr += 4;
+		ptr += prefix_len;
+
+		memcpy(&gw, ptr, sizeof(gw));
+		gw = ntohl(gw);
+		ptr += sizeof(gw);
 
 		print("%i.%i.%i.%i/%i via %i.%i.%i.%i",
 				(ip >> 24) & 0xff,

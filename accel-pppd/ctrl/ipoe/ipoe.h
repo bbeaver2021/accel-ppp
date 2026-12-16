@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 #include <pthread.h>
-#include <linux/if.h>
+#include <net/if.h>
 
 #include "triton.h"
 #include "ap_session.h"
@@ -130,6 +130,17 @@ struct ipoe_session_info {
 	uint32_t peer_addr;
 };
 
+struct ipoe_stat_t
+{
+	unsigned int starting;
+	unsigned int active;
+	unsigned int delayed_offer;
+};
+
+void ipoe_stat_get(struct ipoe_stat_t *stat);
+unsigned int ipoe_stat_starting(void);
+unsigned int ipoe_stat_active(void);
+
 int ipoe_ipv6_nd_start(struct ipoe_serv *serv);
 
 #ifdef USE_LUA
@@ -153,7 +164,8 @@ void ipoe_nl_delete_interfaces(void);
 int ipoe_nl_create();
 void ipoe_nl_delete(int ifindex);
 int ipoe_nl_modify(int ifindex, uint32_t peer_addr, uint32_t addr, uint32_t gw, int link_ifindex, uint8_t *hwaddr);
-void ipoe_nl_get_sessions(struct list_head *list);
+int ipoe_nl_get_sessions(struct list_head *list);
+int ipoe_nl_flush_sessions(void);
 int ipoe_nl_add_exclude(uint32_t addr, int mask);
 void ipoe_nl_del_exclude(uint32_t addr);
 int ipoe_nl_add_net(uint32_t addr, int mask);

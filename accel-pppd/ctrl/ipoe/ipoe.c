@@ -14,11 +14,9 @@
 #include <netinet/ip.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
-#include <linux/if.h>
-#ifdef HAVE_GOOD_IFARP
-#include <linux/if_arp.h>
-#endif
-#include <linux/route.h>
+#include <net/if.h>
+#include <net/if_arp.h>
+#include <net/route.h>
 
 #include "events.h"
 #include "list.h"
@@ -183,9 +181,7 @@ static int conf_check_mac_change;
 static int conf_soft_terminate;
 static int conf_calling_sid = SID_MAC;
 
-static unsigned int stat_starting;
-static unsigned int stat_active;
-static unsigned int stat_delayed_offer;
+static struct ipoe_stat_t ipoe_stat;
 
 static mempool_t ses_pool;
 static mempool_t disc_item_pool;
@@ -227,6 +223,39 @@ static void ipoe_serv_timeout(struct triton_timer_t *t);
 static struct ipoe_session *ipoe_session_create_up(struct ipoe_serv *serv, struct ethhdr *eth, struct iphdr *iph, struct _arphdr *arph);
 static void __terminate(struct ap_session *ses);
 static void ipoe_ipv6_disable(struct ipoe_serv *serv);
+
+void __export ipoe_stat_get(struct ipoe_stat_t *stat)
+{
+	stat->starting = __atomic_load_n(&ipoe_stat.starting, __ATOMIC_RELAXED);
+	stat->active = __atomic_load_n(&ipoe_stat.active, __ATOMIC_RELAXED);
+	stat->delayed_offer = __atomic_load_n(&ipoe_stat.delayed_offer, __ATOMIC_RELAXED);
+}
+
+unsigned int __export ipoe_stat_starting(void)
+{
+	return __atomic_load_n(&ipoe_stat.starting, __ATOMIC_RELAXED);
+}
+
+unsigned int __export ipoe_stat_active(void)
+{
+	return __atomic_load_n(&ipoe_stat.active, __ATOMIC_RELAXED);
+}
+
+static void ipoe_stat_inc(unsigned int *stat)
+{
+	__atomic_add_fetch(stat, 1, __ATOMIC_RELAXED);
+}
+
+static void ipoe_stat_dec(unsigned int *stat)
+{
+	__atomic_sub_fetch(stat, 1, __ATOMIC_RELAXED);
+}
+
+static void ipoe_stat_move(unsigned int *from, unsigned int *to)
+{
+	ipoe_stat_dec(from);
+	ipoe_stat_inc(to);
+}
 
 static void ipoe_ctx_switch(struct triton_context_t *ctx, void *arg)
 {
@@ -362,6 +391,10 @@ static struct ipoe_session *ipoe_session_lookup(struct ipoe_serv *serv, struct d
 		return res;
 
 	list_for_each_entry(ses, &serv->sessions, entry) {
+		/* First loop left opt82_match at 0 for the MAC hit; reset so the
+		 * Option 82 comparisons below are not dead code. */
+		opt82_match = 1;
+
 		if (agent_circuit_id && !ses->agent_circuit_id)
 			continue;
 
@@ -744,7 +777,7 @@ static void ipoe_session_start(struct ipoe_session *ses)
 		}
 	}
 
-	__sync_add_and_fetch(&stat_starting, 1);
+	ipoe_stat_inc(&ipoe_stat.starting);
 
 	assert(!ses->ses.username);
 
@@ -754,6 +787,10 @@ static void ipoe_session_start(struct ipoe_session *ses)
 		ipoe_session_finished(&ses->ses);
 		return;
 	}
+
+	/* take ownership now so the string is freed by ipoe_session_free()
+	 * even if the session terminates before auth_result() consumes it */
+	ses->username = username;
 
 	ses->ses.unit_idx = ses->serv->ifindex;
 
@@ -766,7 +803,6 @@ static void ipoe_session_start(struct ipoe_session *ses)
 		return;
 
 	if (conf_noauth) {
-		ses->username = username;
 		r = PWDB_SUCCESS;
 	} else {
 #ifdef RADIUS
@@ -785,7 +821,6 @@ static void ipoe_session_start(struct ipoe_session *ses)
 		} else
 			pass = username;
 
-		ses->username = username;
 		r = pwdb_check(&ses->ses, (pwdb_callback)auth_result, ses, username, PPP_PAP, pass);
 
 		if (r == PWDB_WAIT)
@@ -863,6 +898,7 @@ static void __ipoe_session_start(struct ipoe_session *ses)
 		if (ses->UP && !ses->ses.ipv4) {
 			log_ppp_error("ipoe: no address specified\n");
 			ap_session_terminate(&ses->ses, TERM_NAS_REQUEST, 1);
+			return;
 		}
 	}
 
@@ -1003,7 +1039,7 @@ static void __ipoe_session_activate(struct ipoe_session *ses)
 	uint32_t addr, gw = 0;
 	struct ipoe_serv *serv = ses->serv;
 
-	if (ses->terminating || ses->started)
+	if (ses->terminating || ses->ses.terminating || ses->started)
 		return;
 
 	log_ppp_debug("ipoe: activate session\n");
@@ -1023,9 +1059,9 @@ static void __ipoe_session_activate(struct ipoe_session *ses)
 			in_addr_t gw;
 			iproute_get(ses->router, &gw, NULL);
 			if (gw)
-				iproute_add(0, ses->siaddr, ses->yiaddr, gw, conf_proto, 32);
+				iproute_add(0, ses->siaddr, ses->yiaddr, gw, conf_proto, 32, NULL);
 			else
-				iproute_add(0, ses->siaddr, ses->router, gw, conf_proto, 32);
+				iproute_add(0, ses->siaddr, ses->router, gw, conf_proto, 32, NULL);
 		}*/
 
 		if (serv->opt_mode == MODE_L3)
@@ -1061,17 +1097,16 @@ static void __ipoe_session_activate(struct ipoe_session *ses)
 		}
 	}
 
-	__sync_sub_and_fetch(&stat_starting, 1);
-	__sync_add_and_fetch(&stat_active, 1);
+	ipoe_stat_move(&ipoe_stat.starting, &ipoe_stat.active);
 	ses->started = 1;
 
 	ap_session_activate(&ses->ses);
 
 	if (ses->ifindex == -1 && !serv->opt_ifcfg) {
 		if (!serv->opt_ip_unnumbered)
-			iproute_add(serv->ifindex, ses->router, ses->yiaddr, 0, conf_proto, ses->mask, 0);
+			iproute_add(serv->ifindex, ses->router, ses->yiaddr, 0, conf_proto, ses->mask, 0, NULL);
 		else
-			iproute_add(serv->ifindex, serv->opt_src ?: ses->router, ses->yiaddr, 0, conf_proto, 32, 0);
+			iproute_add(serv->ifindex, serv->opt_src ?: ses->router, ses->yiaddr, 0, conf_proto, 32, 0, NULL);
 	}
 
 	if (ses->l4_redirect)
@@ -1172,7 +1207,7 @@ static void ipoe_session_started(struct ap_session *s)
 
 	if (ses->ses.ipv4->peer_addr != ses->yiaddr)
 		//ipaddr_add_peer(ses->ses.ifindex, ses->router, ses->yiaddr); // breaks quagga
-		iproute_add(ses->ses.ifindex, ses->router, ses->yiaddr, 0, conf_proto, 32, 0);
+		iproute_add(ses->ses.ifindex, ses->router, ses->yiaddr, 0, conf_proto, 32, 0, NULL);
 
 	if (ses->ifindex != -1 && ses->xid) {
 		ses->dhcpv4 = dhcpv4_create(ses->ctrl.ctx, ses->ses.ifname, "");
@@ -1187,9 +1222,9 @@ static void ipoe_session_started(struct ap_session *s)
 static void ipoe_session_free(struct ipoe_session *ses)
 {
 	if (ses->started)
-		__sync_sub_and_fetch(&stat_active, 1);
+		ipoe_stat_dec(&ipoe_stat.active);
 	else
-		__sync_sub_and_fetch(&stat_starting, 1);
+		ipoe_stat_dec(&ipoe_stat.starting);
 
 	if (ses->timer.tpd)
 		triton_timer_del(&ses->timer);
@@ -1214,6 +1249,9 @@ static void ipoe_session_free(struct ipoe_session *ses)
 
 	if (ses->l4_redirect_ipset)
 		_free(ses->l4_redirect_ipset);
+
+	if (ses->username)
+		_free(ses->username);
 
 	triton_context_unregister(&ses->ctx);
 
@@ -1256,9 +1294,9 @@ static void ipoe_session_finished(struct ap_session *s)
 	} else if (ses->started) {
 		if (!serv->opt_ifcfg) {
 			if (!serv->opt_ip_unnumbered)
-				iproute_del(serv->ifindex, ses->router, ses->yiaddr, 0, conf_proto, ses->mask, 0);
+				iproute_del(serv->ifindex, ses->router, ses->yiaddr, 0, conf_proto, ses->mask, 0, NULL);
 			else
-				iproute_del(serv->ifindex, serv->opt_src ?: ses->router, ses->yiaddr, 0, conf_proto, 32, 0);
+				iproute_del(serv->ifindex, serv->opt_src ?: ses->router, ses->yiaddr, 0, conf_proto, 32, 0, NULL);
 		}
 	}
 
@@ -1268,8 +1306,10 @@ static void ipoe_session_finished(struct ap_session *s)
 	if (ses->relay_addr && ses->serv->dhcpv4_relay)
 		dhcpv4_relay_send_release(ses->serv->dhcpv4_relay, ses->hwaddr, ses->xid, ses->yiaddr, ses->client_id, ses->relay_agent, ses->serv->ifname, conf_agent_remote_id, conf_link_selection);
 
-	if (ses->dhcpv4)
+	if (ses->dhcpv4) {
 		dhcpv4_free(ses->dhcpv4);
+		ses->dhcpv4 = NULL;
+	}
 
 	triton_event_fire(EV_CTRL_FINISHED, s);
 
@@ -1365,10 +1405,10 @@ static struct ipoe_session *ipoe_session_create_dhcpv4(struct ipoe_serv *serv, s
 	if (ap_shutdown)
 		return NULL;
 
-	if (conf_max_starting && ap_session_stat.starting >= conf_max_starting)
+	if (conf_max_starting && ap_session_stat_starting() >= conf_max_starting)
 		return NULL;
 
-	if (conf_max_sessions && ap_session_stat.active + ap_session_stat.starting >= conf_max_sessions)
+	if (conf_max_sessions && ap_session_stat_active() + ap_session_stat_starting() >= conf_max_sessions)
 		return NULL;
 
 	ses = ipoe_session_alloc(serv->ifname);
@@ -1635,7 +1675,7 @@ static void ipoe_serv_disc_timer(struct triton_timer_t *t)
 		list_del(&d->entry);
 		mempool_free(d);
 
-		__sync_sub_and_fetch(&stat_delayed_offer, 1);
+		ipoe_stat_dec(&ipoe_stat.delayed_offer);
 	}
 
 	while (!list_empty(&serv->arp_list)) {
@@ -1649,12 +1689,14 @@ static void ipoe_serv_disc_timer(struct triton_timer_t *t)
 			break;
 		}
 
+		pthread_mutex_lock(&serv->lock);
 		ipoe_session_create_up(serv, NULL, NULL, &d->arph);
+		pthread_mutex_unlock(&serv->lock);
 
 		list_del(&d->entry);
 		mempool_free(d);
 
-		__sync_sub_and_fetch(&stat_delayed_offer, 1);
+		ipoe_stat_dec(&ipoe_stat.delayed_offer);
 	}
 
 	if (list_empty(&serv->disc_list) && list_empty(&serv->arp_list))
@@ -1675,7 +1717,7 @@ static void ipoe_serv_add_disc_arp(struct ipoe_serv *serv, struct _arphdr *arph,
 	if (!d)
 		return;
 
-	__sync_add_and_fetch(&stat_delayed_offer, 1);
+	ipoe_stat_inc(&ipoe_stat.delayed_offer);
 
 	memcpy(&d->arph, arph, sizeof(*arph));
 	clock_gettime(CLOCK_MONOTONIC, &d->ts);
@@ -1695,7 +1737,7 @@ static void ipoe_serv_add_disc(struct ipoe_serv *serv, struct dhcpv4_packet *pac
 	if (!d)
 		return;
 
-	__sync_add_and_fetch(&stat_delayed_offer, 1);
+	ipoe_stat_inc(&ipoe_stat.delayed_offer);
 
 	dhcpv4_packet_ref(pack);
 	d->pack = pack;
@@ -1724,7 +1766,7 @@ static int ipoe_serv_check_disc(struct ipoe_serv *serv, struct dhcpv4_packet *pa
 		dhcpv4_packet_free(d->pack);
 		mempool_free(d);
 
-		__sync_sub_and_fetch(&stat_delayed_offer, 1);
+		ipoe_stat_dec(&ipoe_stat.delayed_offer);
 
 		return 1;
 	}
@@ -1803,6 +1845,7 @@ static int check_notify(struct ipoe_serv *serv, struct dhcpv4_packet *pack)
 	struct dhcpv4_option *opt = dhcpv4_packet_find_opt(pack, 43);
 	struct ipoe_session *ses;
 	unsigned int w;
+	uint32_t value;
 
 	if (!opt)
 		return 0;
@@ -1810,14 +1853,20 @@ static int check_notify(struct ipoe_serv *serv, struct dhcpv4_packet *pack)
 	if (opt->len != 8 + ETH_ALEN)
 		return 0;
 
-	if (*(uint32_t *)opt->data != htonl(ACCEL_PPP_MAGIC))
+	memcpy(&value, opt->data, sizeof(value));
+	if (value != htonl(ACCEL_PPP_MAGIC))
 		return 0;
 
-	w = htonl(*(uint32_t *)(opt->data + 4));
+	memcpy(&value, opt->data + sizeof(value), sizeof(value));
+	w = ntohl(value);
 
 	list_for_each_entry(ses, &serv->sessions, entry) {
 		if (ses->xid == pack->hdr->xid && memcmp(pack->hdr->chaddr, ses->hwaddr, ETH_ALEN) == 0) {
-			if (w < ses->weight || ses->weight == 0 || (w == ses->weight && memcmp(serv->hwaddr, opt->data + 8, ETH_ALEN) < 0)) {
+			/* weight 0 means clustering is unused; never terminate on notify */
+			if (ses->weight &&
+			    (w < ses->weight ||
+			     (w == ses->weight &&
+			      memcmp(serv->hwaddr, opt->data + 8, ETH_ALEN) < 0))) {
 				log_debug("ipoe: terminate %s by weight %u (%u)\n", ses->ses.ifname, w, ses->weight);
 				triton_context_call(&ses->ctx, (triton_event_func)__terminate, &ses->ses);
 			}
@@ -1872,7 +1921,7 @@ static void __ipoe_recv_dhcpv4(struct dhcpv4_serv *dhcpv4, struct dhcpv4_packet 
 			if (!ses)
 				goto out;
 
-			ses->weight = weight = serv->opt_weight >= 0 ? serv->sess_cnt * serv->opt_weight : (stat_active + 1) * conf_weight;
+			ses->weight = weight = serv->opt_weight >= 0 ? serv->sess_cnt * serv->opt_weight : (ipoe_stat_active() + 1) * conf_weight;
 		}	else {
 			if (ses->terminate) {
 				triton_context_call(ses->ctrl.ctx, (triton_event_func)ipoe_session_terminated, ses);
@@ -1997,12 +2046,14 @@ static void ipoe_ses_recv_dhcpv4_relay(struct dhcpv4_packet *pack)
 {
 	struct ipoe_session *ses = container_of(triton_context_self(), typeof(*ses), ctx);
 	struct dhcpv4_option *opt;
+	uint32_t value;
 
 	if (ses->dhcpv4_relay_reply)
 		dhcpv4_packet_free(ses->dhcpv4_relay_reply);
 
 	if (!ses->dhcpv4_request) {
 		ses->dhcpv4_relay_reply = NULL;
+		dhcpv4_packet_free(pack);
 		return;
 	}
 
@@ -2014,24 +2065,32 @@ static void ipoe_ses_recv_dhcpv4_relay(struct dhcpv4_packet *pack)
 	}
 
 	opt = dhcpv4_packet_find_opt(pack, 51);
-	if (opt)
-		ses->lease_time = ntohl(*(uint32_t *)opt->data);
+	if (opt) {
+		memcpy(&value, opt->data, sizeof(value));
+		ses->lease_time = ntohl(value);
+	}
 
 	opt = dhcpv4_packet_find_opt(pack, 58);
-	if (opt)
-		ses->renew_time = ntohl(*(uint32_t *)opt->data);
+	if (opt) {
+		memcpy(&value, opt->data, sizeof(value));
+		ses->renew_time = ntohl(value);
+	}
 
 	opt = dhcpv4_packet_find_opt(pack, 59);
-	if (opt)
-		ses->rebind_time = ntohl(*(uint32_t *)opt->data);
+	if (opt) {
+		memcpy(&value, opt->data, sizeof(value));
+		ses->rebind_time = ntohl(value);
+	}
 
 	opt = dhcpv4_packet_find_opt(pack, 1);
-	if (opt)
-		ses->mask = parse_dhcpv4_mask(ntohl(*(uint32_t *)opt->data));
+	if (opt) {
+		memcpy(&value, opt->data, sizeof(value));
+		ses->mask = parse_dhcpv4_mask(ntohl(value));
+	}
 
 	opt = dhcpv4_packet_find_opt(pack, 3);
 	if (opt)
-		ses->router = *(uint32_t *)opt->data;
+		memcpy(&ses->router, opt->data, sizeof(ses->router));
 
 	if (pack->msg_type == DHCPOFFER) {
 		if (ses->ses.state == AP_STATE_STARTING) {
@@ -2110,10 +2169,10 @@ static struct ipoe_session *ipoe_session_create_up(struct ipoe_serv *serv, struc
 	if (ap_shutdown)
 		return NULL;
 
-	if (conf_max_starting && ap_session_stat.starting >= conf_max_starting)
+	if (conf_max_starting && ap_session_stat_starting() >= conf_max_starting)
 		return NULL;
 
-	if (conf_max_sessions && ap_session_stat.active + ap_session_stat.starting >= conf_max_sessions)
+	if (conf_max_sessions && ap_session_stat_active() + ap_session_stat_starting() >= conf_max_sessions)
 		return NULL;
 
 	if (connlimit_loaded && connlimit_check(serv->opt_shared ? cl_key_from_ipv4(saddr) : serv->ifindex))
@@ -2218,8 +2277,10 @@ static void ipoe_session_create_auto(struct ipoe_serv *serv)
 
 	triton_context_register(&ses->ctx, &ses->ses);
 
+	pthread_mutex_lock(&serv->lock);
 	list_add_tail(&ses->entry, &serv->sessions);
 	serv->sess_cnt++;
+	pthread_mutex_unlock(&serv->lock);
 
 	triton_context_call(&ses->ctx, (triton_event_func)ipoe_session_start, ses);
 
@@ -2330,7 +2391,7 @@ void ipoe_serv_recv_arp(struct ipoe_serv *serv, struct _arphdr *arph)
 				list_del(&d->entry);
 				mempool_free(d);
 
-				__sync_sub_and_fetch(&stat_delayed_offer, 1);
+				ipoe_stat_dec(&ipoe_stat.delayed_offer);
 
 				break;
 			}
@@ -2376,7 +2437,7 @@ static void ev_radius_access_accept(struct ev_radius_t *ev)
 					ses->siaddr = attr->val.ipaddr;
 					break;
 				case DHCP_Router_Address:
-					ses->router = *(in_addr_t *)attr->raw;
+					memcpy(&ses->router, attr->raw, sizeof(ses->router));
 					break;
 				case DHCP_Subnet_Mask:
 					ses->mask = ipaddr_to_prefix(attr->val.ipaddr);
@@ -2627,14 +2688,14 @@ static void ipoe_serv_release(struct ipoe_serv *serv)
 		list_del(&d->entry);
 		dhcpv4_packet_free(d->pack);
 		mempool_free(d);
-		__sync_sub_and_fetch(&stat_delayed_offer, 1);
+		ipoe_stat_dec(&ipoe_stat.delayed_offer);
 	}
 
 	while (!list_empty(&serv->arp_list)) {
 		struct arp_item *d = list_entry(serv->arp_list.next, typeof(*d), entry);
 		list_del(&d->entry);
 		mempool_free(d);
-		__sync_sub_and_fetch(&stat_delayed_offer, 1);
+		ipoe_stat_dec(&ipoe_stat.delayed_offer);
 	}
 
 	while (!list_empty(&serv->req_list)) {
@@ -2707,10 +2768,14 @@ static void l4_redirect_ctx_close(struct triton_context_t *ctx)
 
 static int show_stat_exec(const char *cmd, char * const *fields, int fields_cnt, void *client)
 {
+	struct ipoe_stat_t stat;
+
+	ipoe_stat_get(&stat);
+
 	cli_send(client, "ipoe:\r\n");
-	cli_sendv(client,"  starting: %u\r\n", stat_starting);
-	cli_sendv(client,"  active: %u\r\n", stat_active);
-	cli_sendv(client,"  delayed: %u\r\n", stat_delayed_offer);
+	cli_sendv(client,"  starting: %u\r\n", stat.starting);
+	cli_sendv(client,"  active: %u\r\n", stat.active);
+	cli_sendv(client,"  delayed: %u\r\n", stat.delayed_offer);
 
 	return CLI_CMD_OK;
 }
@@ -2726,12 +2791,6 @@ static void print_session_type(struct ap_session *s, char *buf)
 			strcpy(buf, "dhcp");
 	} else
 		*buf = 0;
-}
-
-void __export ipoe_get_stat(unsigned int **starting, unsigned int **active)
-{
-	*starting = &stat_starting;
-	*active = &stat_active;
 }
 
 static void __terminate(struct ap_session *ses)
@@ -2771,9 +2830,10 @@ struct ipoe_serv *ipoe_find_serv(const char *ifname)
 static int get_offer_delay()
 {
 	struct delay *r, *prev = NULL;
+	unsigned int active = ipoe_stat_active();
 
 	list_for_each_entry(r, &conf_offer_delay, entry) {
-		if (!prev || stat_active >= r->conn_cnt) {
+		if (!prev || active >= r->conn_cnt) {
 			prev = r;
 			continue;
 		}
@@ -2947,32 +3007,38 @@ static void ipoe_serv_timeout(struct triton_timer_t *t)
 static void ipoe_ipv6_enable(struct ipoe_serv *serv)
 {
 	struct ifreq ifr;
+	uint32_t addr;
 
 	strcpy(ifr.ifr_name, serv->ifname);
 
 	ifr.ifr_hwaddr.sa_family = AF_UNSPEC;
 	ifr.ifr_hwaddr.sa_data[0] = 0x33;
 	ifr.ifr_hwaddr.sa_data[1] = 0x33;
-	*(uint32_t *)(ifr.ifr_hwaddr.sa_data + 2) = htonl(0x02);
+	addr = htonl(0x02);
+	memcpy(ifr.ifr_hwaddr.sa_data + 2, &addr, sizeof(addr));
 	ioctl(sock_fd, SIOCADDMULTI, &ifr);
 
-	*(uint32_t *)(ifr.ifr_hwaddr.sa_data + 2) = htonl(0x010002);
+	addr = htonl(0x010002);
+	memcpy(ifr.ifr_hwaddr.sa_data + 2, &addr, sizeof(addr));
 	ioctl(sock_fd, SIOCADDMULTI, &ifr);
 }
 
 static void ipoe_ipv6_disable(struct ipoe_serv *serv)
 {
 	struct ifreq ifr;
+	uint32_t addr;
 
 	strcpy(ifr.ifr_name, serv->ifname);
 
 	ifr.ifr_hwaddr.sa_family = AF_UNSPEC;
 	ifr.ifr_hwaddr.sa_data[0] = 0x33;
 	ifr.ifr_hwaddr.sa_data[1] = 0x33;
-	*(uint32_t *)(ifr.ifr_hwaddr.sa_data + 2) = htonl(0x02);
+	addr = htonl(0x02);
+	memcpy(ifr.ifr_hwaddr.sa_data + 2, &addr, sizeof(addr));
 	ioctl(sock_fd, SIOCDELMULTI, &ifr);
 
-	*(uint32_t *)(ifr.ifr_hwaddr.sa_data + 2) = htonl(0x010002);
+	addr = htonl(0x010002);
+	memcpy(ifr.ifr_hwaddr.sa_data + 2, &addr, sizeof(addr));
 	ioctl(sock_fd, SIOCDELMULTI, &ifr);
 }
 
@@ -3486,7 +3552,7 @@ static void load_gw_addr(struct conf_sect_t *sect)
 			continue;
 		}
 
-		a->mask1 = ((1 << a->mask) - 1) << (32 - a->mask);
+		a->mask1 = (int)(((1u << a->mask) - 1u) << (32 - a->mask));
 		list_add_tail(&a->entry, &conf_gw_addr);
 	}
 }
@@ -3550,19 +3616,6 @@ static void load_radius_attrs(void)
 }
 #endif
 
-static void strip(char *str)
-{
-	char *ptr = str;
-	char *endptr = strchr(str, 0);
-	while (1) {
-		ptr = strchr(ptr, ' ');
-		if (ptr)
-			memmove(ptr, ptr + 1, endptr - ptr - 1);
-		else
-			break;
-	}
-}
-
 int parse_offer_delay(const char *str)
 {
 	char *str1;
@@ -3579,7 +3632,7 @@ int parse_offer_delay(const char *str)
 		return 0;
 
 	str1 = _strdup(str);
-	strip(str1);
+	u_strstrip(str1, ' ');
 
 	ptr1 = str1;
 
@@ -3595,17 +3648,23 @@ int parse_offer_delay(const char *str)
 		memset(r, 0, sizeof(*r));
 
 		r->delay = strtol(ptr1, &endptr, 10);
-		if (*endptr)
+		if (*endptr) {
+			_free(r);
 			goto out_err;
+		}
 
 		if (list_empty(&conf_offer_delay))
 			r->conn_cnt = 0;
 		else {
-			if (!ptr3)
+			if (!ptr3) {
+				_free(r);
 				goto out_err;
+			}
 			r->conn_cnt = strtol(ptr3 + 1, &endptr, 10);
-			if (*endptr)
+			if (*endptr) {
+				_free(r);
 				goto out_err;
+			}
 		}
 
 		list_add_tail(&r->entry, &conf_offer_delay);
@@ -3620,6 +3679,11 @@ int parse_offer_delay(const char *str)
 	return 0;
 
 out_err:
+	while (!list_empty(&conf_offer_delay)) {
+		r = list_entry(conf_offer_delay.next, typeof(*r), entry);
+		list_del(&r->entry);
+		_free(r);
+	}
 	_free(str1);
 	log_error("ipoe: failed to parse offer-delay\n");
 	return -1;
@@ -3786,6 +3850,7 @@ static void parse_local_net(const char *opt)
 	char str[17];
 	in_addr_t addr;
 	int mask;
+	unsigned long val;
 	char *endptr;
 	struct local_net *n;
 
@@ -3796,9 +3861,10 @@ static void parse_local_net(const char *opt)
 		addr = inet_addr(str);
 		if (addr == INADDR_NONE)
 			goto out_err;
-		mask = strtoul(ptr + 1, &endptr, 10);
-		if (mask > 32)
+		val = strtoul(ptr + 1, &endptr, 10);
+		if (*endptr || val > 32)
 			goto out_err;
+		mask = val;
 	} else {
 		addr = inet_addr(opt);
 		if (addr == INADDR_NONE)
@@ -3806,7 +3872,7 @@ static void parse_local_net(const char *opt)
 		mask = 24;
 	}
 
-	mask = htonl(mask ? ~0 << (32 - mask) : 0);
+	mask = htonl(mask ? UINT32_MAX << (32 - mask) : 0);
 	addr = addr & mask;
 
 	list_for_each_entry(n, &local_nets, entry) {

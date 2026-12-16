@@ -95,7 +95,7 @@ void __export *mempool_alloc(mempool_t *pool)
 {
 	struct _mempool_t *p = (struct _mempool_t *)pool;
 	struct _item_t *it;
-	uint32_t size = sizeof(*it) + p->size + 8;
+	size_t size = sizeof(*it) + p->size + 8;
 
 	spin_lock(&p->lock);
 	if (!list_empty(&p->items)) {
@@ -104,7 +104,7 @@ void __export *mempool_alloc(mempool_t *pool)
 		spin_unlock(&p->lock);
 
 		--p->objects;
-		__sync_sub_and_fetch(&triton_stat.mempool_available, size);
+		triton_stat_mempool_available_sub(size);
 
 		return it->ptr;
 	}
@@ -121,10 +121,10 @@ void __export *mempool_alloc(mempool_t *pool)
 		it = (struct _item_t *)mmap_ptr;
 		mmap_ptr += size;
 		spin_unlock(&mmap_lock);
-		__sync_sub_and_fetch(&triton_stat.mempool_available, size);
+		triton_stat_mempool_available_sub(size);
 	} else {
 		it = _malloc(size);
-		__sync_add_and_fetch(&triton_stat.mempool_allocated, size);
+		triton_stat_mempool_allocated_add(size);
 	}
 
 	if (!it) {
@@ -140,7 +140,7 @@ void __export mempool_free(void *ptr)
 {
 	struct _item_t *it = container_of(ptr, typeof(*it), ptr);
 	struct _mempool_t *p = it->owner;
-	uint32_t size = sizeof(*it) + it->owner->size + 8;
+	size_t size = sizeof(*it) + it->owner->size + 8;
 	int need_free = 0;
 
 #ifdef MEMDEBUG
@@ -161,6 +161,8 @@ void __export mempool_free(void *ptr)
 
 	it->magic1 = 0;
 #endif
+
+	memset(it->ptr, 0, p->size);
 
 	spin_lock(&p->lock);
 #ifdef MEMDEBUG
@@ -184,9 +186,9 @@ void __export mempool_free(void *ptr)
 #else
 	if (need_free) {
 		_free(it);
-		__sync_sub_and_fetch(&triton_stat.mempool_allocated, size);
+		triton_stat_mempool_allocated_sub(size);
 	} else
-		__sync_add_and_fetch(&triton_stat.mempool_available, size);
+		triton_stat_mempool_available_add(size);
 #endif
 
 }
@@ -220,7 +222,7 @@ static void mempool_clean(void)
 {
 	struct _mempool_t *p;
 	struct _item_t *it;
-	uint32_t size;
+	size_t size;
 
 	triton_log_error("mempool: clean");
 
@@ -238,8 +240,8 @@ static void mempool_clean(void)
 #endif
 			list_del(&it->entry);
 			_free(it);
-			__sync_sub_and_fetch(&triton_stat.mempool_allocated, size);
-			__sync_sub_and_fetch(&triton_stat.mempool_available, size);
+			triton_stat_mempool_allocated_sub(size);
+			triton_stat_mempool_available_sub(size);
 #ifdef VALGRIND
 			} else
 				break;
@@ -257,7 +259,7 @@ static void sigclean(int num)
 
 static int mmap_grow(void)
 {
-	int size = sysconf(_SC_PAGESIZE) * (1 << PAGE_ORDER);
+	size_t size = sysconf(_SC_PAGESIZE) * (1 << PAGE_ORDER);
 	uint8_t *ptr;
 
 	if (mmap_endptr) {
@@ -275,8 +277,8 @@ static int mmap_grow(void)
 
 	mmap_endptr = ptr + size;
 
-	__sync_add_and_fetch(&triton_stat.mempool_allocated, size);
-	__sync_add_and_fetch(&triton_stat.mempool_available, size);
+	triton_stat_mempool_allocated_add(size);
+	triton_stat_mempool_available_add(size);
 
 	return 0;
 oom:
@@ -301,4 +303,3 @@ static void __init init(void)
 
 	mmap_grow();
 }
-

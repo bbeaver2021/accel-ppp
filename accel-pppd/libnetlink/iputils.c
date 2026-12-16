@@ -11,10 +11,13 @@
 #include <errno.h>
 #include <time.h>
 #include <sys/uio.h>
-//#include <linux/if_link.h>
+#ifdef HAVE_VRF
+#include <linux/if_link.h>
+#endif
 //#include <linux/if_addr.h>
 //#include <linux/rtnetlink.h>
 #include <linux/fib_rules.h>
+#include <net/if.h>
 
 #include "log.h"
 
@@ -60,9 +63,11 @@ static int store_nlmsg(const struct sockaddr_nl *who, struct nlmsghdr *n, void *
 
 	if (tb[IFLA_LINKINFO]) {
 		parse_rtattr_nested(tb2, IFLA_MAX, tb[IFLA_LINKINFO]);
-		if (tb2[IFLA_INFO_KIND] && !strcmp(RTA_DATA(tb2[IFLA_INFO_KIND]), "vlan")) {
+		if (tb2[IFLA_INFO_KIND] && tb2[IFLA_INFO_DATA] &&
+		    !strcmp(RTA_DATA(tb2[IFLA_INFO_KIND]), "vlan")) {
 			parse_rtattr_nested(tb2, IFLA_MAX, tb2[IFLA_INFO_DATA]);
-			vid = *(uint16_t *)RTA_DATA(tb2[IFLA_VLAN_ID]);
+			if (tb2[IFLA_VLAN_ID])
+				vid = *(uint16_t *)RTA_DATA(tb2[IFLA_VLAN_ID]);
 		}
 	}
 
@@ -127,7 +132,7 @@ int __export iplink_get_stats(int ifindex, struct rtnl_link_stats64 *stats)
 	req.i.ifi_family = AF_PACKET;
 	req.i.ifi_index = ifindex;
 
-	if (rtnl_talk(rth, &req.n, 0, 0, &req.n, NULL, NULL, 0) < 0)
+	if (rtnl_talk(rth, &req.n, 0, 0, &req.n, sizeof(req), NULL, NULL, 0) < 0)
 		goto out;
 
 	if (req.n.nlmsg_type != RTM_NEWLINK)
@@ -176,7 +181,7 @@ int __export iplink_set_mtu(int ifindex, int mtu)
 
 	addattr_l(&req.n, 1024, IFLA_MTU, &mtu, 4);
 
-	r = rtnl_talk(rth, &req.n, 0, 0, NULL, NULL, NULL, 0);
+	r = rtnl_talk(rth, &req.n, 0, 0, NULL, 0, NULL, NULL, 0);
 
 	net->rtnl_put(rth);
 
@@ -219,7 +224,7 @@ int __export iplink_vlan_add(const char *ifname, int ifindex, int vid)
 
 	linkinfo->rta_len = (void *)NLMSG_TAIL(&req.n) - (void *)linkinfo;
 
-	if (rtnl_talk(rth, &req.n, 0, 0, NULL, NULL, NULL, 0) < 0)
+	if (rtnl_talk(rth, &req.n, 0, 0, NULL, 0, NULL, NULL, 0) < 0)
 		r = -1;
 
 	net->rtnl_put(rth);
@@ -259,7 +264,7 @@ int __export iplink_vlan_del(int ifindex)
 
 	linkinfo->rta_len = (void *)NLMSG_TAIL(&req.n) - (void *)linkinfo;
 
-	if (rtnl_talk(rth, &req.n, 0, 0, NULL, NULL, NULL, 0) < 0)
+	if (rtnl_talk(rth, &req.n, 0, 0, NULL, 0, NULL, NULL, 0) < 0)
 		r = -1;
 
 	net->rtnl_put(rth);
@@ -291,7 +296,7 @@ int __export iplink_vlan_get_vid(int ifindex, int *iflink)
 	req.i.ifi_family = AF_PACKET;
 	req.i.ifi_index = ifindex;
 
-	if (rtnl_talk(rth, &req.n, 0, 0, &req.n, NULL, NULL, 0) < 0)
+	if (rtnl_talk(rth, &req.n, 0, 0, &req.n, sizeof(req), NULL, NULL, 0) < 0)
 		goto out;
 
 	if (req.n.nlmsg_type != RTM_NEWLINK)
@@ -315,10 +320,13 @@ int __export iplink_vlan_get_vid(int ifindex, int *iflink)
 
 	parse_rtattr_nested(tb, IFLA_MAX, tb[IFLA_LINKINFO]);
 
-	if (!tb[IFLA_INFO_KIND] || strcmp(RTA_DATA(tb[IFLA_INFO_KIND]), "vlan"))
+	if (!tb[IFLA_INFO_KIND] || !tb[IFLA_INFO_DATA] ||
+	    strcmp(RTA_DATA(tb[IFLA_INFO_KIND]), "vlan"))
 		goto out;
 
 	parse_rtattr_nested(tb, IFLA_MAX, tb[IFLA_INFO_DATA]);
+	if (!tb[IFLA_VLAN_ID])
+		goto out;
 	r = *(uint16_t *)RTA_DATA(tb[IFLA_VLAN_ID]);
 
 out:
@@ -352,7 +360,7 @@ int __export ipaddr_add(int ifindex, in_addr_t addr, int mask)
 
 	addattr32(&req.n, sizeof(req), IFA_LOCAL, addr);
 
-	if (rtnl_talk(rth, &req.n, 0, 0, NULL, NULL, NULL, 0) < 0)
+	if (rtnl_talk(rth, &req.n, 0, 0, NULL, 0, NULL, NULL, 0) < 0)
 		r = -1;
 
 	net->rtnl_put(rth);
@@ -385,7 +393,7 @@ int __export ipaddr_add_peer(int ifindex, in_addr_t addr, in_addr_t peer_addr)
 	addattr32(&req.n, sizeof(req), IFA_LOCAL, addr);
 	addattr32(&req.n, sizeof(req), IFA_ADDRESS, peer_addr);
 
-	if (rtnl_talk(rth, &req.n, 0, 0, NULL, NULL, NULL, 0) < 0)
+	if (rtnl_talk(rth, &req.n, 0, 0, NULL, 0, NULL, NULL, 0) < 0)
 		r = -1;
 
 	net->rtnl_put(rth);
@@ -417,7 +425,7 @@ int __export ipaddr_del(int ifindex, in_addr_t addr, int mask)
 
 	addattr32(&req.n, sizeof(req), IFA_LOCAL, addr);
 
-	if (rtnl_talk(rth, &req.n, 0, 0, NULL, NULL, NULL, 0) < 0)
+	if (rtnl_talk(rth, &req.n, 0, 0, NULL, 0, NULL, NULL, 0) < 0)
 		r = -1;
 
 	net->rtnl_put(rth);
@@ -450,7 +458,7 @@ int __export ipaddr_del_peer(int ifindex, in_addr_t addr, in_addr_t peer)
 	addattr32(&req.n, sizeof(req), IFA_LOCAL, addr);
 	addattr32(&req.n, sizeof(req), IFA_ADDRESS, peer);
 
-	if (rtnl_talk(rth, &req.n, 0, 0, NULL, NULL, NULL, 0) < 0)
+	if (rtnl_talk(rth, &req.n, 0, 0, NULL, 0, NULL, NULL, 0) < 0)
 		r = -1;
 
 	net->rtnl_put(rth);
@@ -458,7 +466,89 @@ int __export ipaddr_del_peer(int ifindex, in_addr_t addr, in_addr_t peer)
 	return r;
 }
 
-int __export iproute_add(int ifindex, in_addr_t src, in_addr_t dst, in_addr_t gw, int proto, int mask, uint32_t prio)
+#ifdef HAVE_VRF
+static int ipvrf_get_table(uint32_t *tb_id, const char *vrf_name)
+{
+	struct iplink_req {
+		struct nlmsghdr n;
+		struct ifinfomsg i;
+		char buf[4096];
+	} req;
+	struct rtattr *tb[IFLA_MAX+1];
+	struct rtattr *li[IFLA_INFO_MAX+1];
+	struct rtattr *vrf_attr[IFLA_VRF_MAX + 1];
+	struct ifinfomsg *ifi;
+	struct rtnl_handle *rth;
+	int len;
+	int r = -1;
+	*tb_id = RT_TABLE_MAIN;
+
+	if (!vrf_name)
+		return 0;
+
+	log_ppp_info2("utils: getting route table for %s\n", vrf_name);
+
+	rth = net->rtnl_get();
+	if (!rth)
+		return -1;
+
+	memset(&req, 0, sizeof(req) - 4096);
+
+	req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+	req.n.nlmsg_flags = NLM_F_REQUEST;
+	req.n.nlmsg_type = RTM_GETLINK;
+	req.i.ifi_family = AF_UNSPEC;
+
+	addattr_l(&req.n, 4096, IFLA_IFNAME, vrf_name, strnlen(vrf_name, IFNAMSIZ));
+
+	r = rtnl_talk(rth, &req.n, 0, 0, &req.n, sizeof(req), NULL, NULL, 0);
+	if (r < 0) {
+		log_ppp_error("BUG: route table \"%s\" not found\n", vrf_name);
+		goto out;
+	}
+
+	ifi = NLMSG_DATA(&req.n);
+
+	len = req.n.nlmsg_len;
+
+	len -= NLMSG_LENGTH(sizeof(*ifi));
+	if (len < 0) {
+		goto error;
+	}
+
+	parse_rtattr(tb, IFLA_MAX, IFLA_RTA(ifi), len);
+
+	if (!tb[IFLA_LINKINFO])
+		goto error;
+
+	parse_rtattr_nested(li, IFLA_INFO_MAX, tb[IFLA_LINKINFO]);
+
+	if (!li[IFLA_INFO_KIND] || !li[IFLA_INFO_DATA])
+		goto error;
+
+	if (strncmp(RTA_DATA(li[IFLA_INFO_KIND]), "vrf", 4)) {
+		log_ppp_error("BUG: link \"%s\" is not VRF\n", vrf_name);
+		goto error;
+	}
+
+	parse_rtattr_nested(vrf_attr, IFLA_VRF_MAX, li[IFLA_INFO_DATA]);
+	if (vrf_attr[IFLA_VRF_TABLE])
+		*tb_id = *(uint32_t *)RTA_DATA(vrf_attr[IFLA_VRF_TABLE]);
+
+	if (*tb_id == 0)
+		log_ppp_error("BUG: VRF %s is missing table id\n", vrf_name);
+
+	r = 0;
+	goto out;
+error:
+	r = -1;
+out:
+	net->rtnl_put(rth);
+	return r;
+}
+#endif
+
+int __export iproute_add(int ifindex, in_addr_t src, in_addr_t dst, in_addr_t gw, int proto, int mask, uint32_t prio, const char *vrf_name)
 {
 	struct ipaddr_req {
 		struct nlmsghdr n;
@@ -473,16 +563,26 @@ int __export iproute_add(int ifindex, in_addr_t src, in_addr_t dst, in_addr_t gw
 
 	memset(&req, 0, sizeof(req) - 4096);
 
+	uint32_t rt_table = RT_TABLE_MAIN;
+#ifdef HAVE_VRF
+	if (ipvrf_get_table(&rt_table, vrf_name) < 0) {
+		r = -1;
+		goto out;
+	}
+#endif
+
 	req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
 	req.n.nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE;
 	req.n.nlmsg_type = RTM_NEWROUTE;
 	req.i.rtm_family = AF_INET;
-	req.i.rtm_table = RT_TABLE_MAIN;
+	req.i.rtm_table = rt_table;
 	req.i.rtm_scope = gw ? RT_SCOPE_UNIVERSE : RT_SCOPE_LINK;
 	req.i.rtm_protocol = proto;
 	req.i.rtm_type = RTN_UNICAST;
 	req.i.rtm_dst_len = mask;
 
+	if (rt_table != RT_TABLE_MAIN)
+		addattr32(&req.n, sizeof(req), RTA_TABLE, rt_table);
 	if (ifindex)
 		addattr32(&req.n, sizeof(req), RTA_OIF, ifindex);
 	if (src)
@@ -493,15 +593,16 @@ int __export iproute_add(int ifindex, in_addr_t src, in_addr_t dst, in_addr_t gw
 		addattr32(&req.n, sizeof(req), RTA_PRIORITY, prio);
 	addattr32(&req.n, sizeof(req), RTA_DST, dst);
 
-	if (rtnl_talk(rth, &req.n, 0, 0, NULL, NULL, NULL, 0) < 0)
+	if (rtnl_talk(rth, &req.n, 0, 0, NULL, 0, NULL, NULL, 0) < 0)
 		r = -1;
 
+out:
 	net->rtnl_put(rth);
 
 	return r;
 }
 
-int __export iproute_del(int ifindex, in_addr_t src, in_addr_t dst, in_addr_t gw, int proto, int mask, uint32_t prio)
+int __export iproute_del(int ifindex, in_addr_t src, in_addr_t dst, in_addr_t gw, int proto, int mask, uint32_t prio, const char *vrf_name)
 {
 	struct ipaddr_req {
 		struct nlmsghdr n;
@@ -516,16 +617,26 @@ int __export iproute_del(int ifindex, in_addr_t src, in_addr_t dst, in_addr_t gw
 
 	memset(&req, 0, sizeof(req) - 4096);
 
+	uint32_t rt_table = RT_TABLE_MAIN;
+#ifdef HAVE_VRF
+	if (ipvrf_get_table(&rt_table, vrf_name) < 0) {
+		r = -1;
+		goto out;
+	}
+#endif
+
 	req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
 	req.n.nlmsg_flags = NLM_F_REQUEST;
 	req.n.nlmsg_type = RTM_DELROUTE;
 	req.i.rtm_family = AF_INET;
-	req.i.rtm_table = RT_TABLE_MAIN;
+	req.i.rtm_table = rt_table;
 	req.i.rtm_scope = gw ? RT_SCOPE_UNIVERSE : RT_SCOPE_LINK;
 	req.i.rtm_protocol = proto;
 	req.i.rtm_type = RTN_UNICAST;
 	req.i.rtm_dst_len = mask;
 
+	if (rt_table != RT_TABLE_MAIN)
+		addattr32(&req.n, sizeof(req), RTA_TABLE, rt_table);
 	if (ifindex)
 		addattr32(&req.n, sizeof(req), RTA_OIF, ifindex);
 	if (src)
@@ -536,15 +647,16 @@ int __export iproute_del(int ifindex, in_addr_t src, in_addr_t dst, in_addr_t gw
 		addattr32(&req.n, sizeof(req), RTA_PRIORITY, prio);
 	addattr32(&req.n, sizeof(req), RTA_DST, dst);
 
-	if (rtnl_talk(rth, &req.n, 0, 0, NULL, NULL, NULL, 0) < 0)
+	if (rtnl_talk(rth, &req.n, 0, 0, NULL, 0, NULL, NULL, 0) < 0)
 		r = -1;
 
+out:
 	net->rtnl_put(rth);
 
 	return r;
 }
 
-int __export ip6route_add(int ifindex, const struct in6_addr *dst, int pref_len, const struct in6_addr *gw, int proto, uint32_t prio)
+int __export ip6route_add(int ifindex, const struct in6_addr *dst, int pref_len, const struct in6_addr *gw, int proto, uint32_t prio, const char *vrf_name)
 {
 	struct ipaddr_req {
 		struct nlmsghdr n;
@@ -558,18 +670,28 @@ int __export ip6route_add(int ifindex, const struct in6_addr *dst, int pref_len,
 		return -1;
 
 	memset(&req, 0, sizeof(req) - 4096);
+
+	uint32_t rt_table = RT_TABLE_MAIN;
+#ifdef HAVE_VRF
+	if (ipvrf_get_table(&rt_table, vrf_name) < 0) {
+		r = -1;
+		goto out;
+	}
+#endif
 
 	req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
 	req.n.nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE;
 	req.n.nlmsg_type = RTM_NEWROUTE;
 	req.i.rtm_family = AF_INET6;
-	req.i.rtm_table = RT_TABLE_MAIN;
+	req.i.rtm_table = rt_table;
 	req.i.rtm_scope = RT_SCOPE_UNIVERSE;
 	req.i.rtm_protocol = proto;
 	req.i.rtm_type = RTN_UNICAST;
 	req.i.rtm_dst_len = pref_len;
 
 	addattr_l(&req.n, sizeof(req), RTA_DST, dst, sizeof(*dst));
+	if (rt_table != RT_TABLE_MAIN)
+		addattr32(&req.n, sizeof(req), RTA_TABLE, rt_table);
 	if (ifindex)
 		addattr32(&req.n, sizeof(req), RTA_OIF, ifindex);
 	if (gw)
@@ -577,15 +699,16 @@ int __export ip6route_add(int ifindex, const struct in6_addr *dst, int pref_len,
 	if (prio)
 		addattr32(&req.n, sizeof(req), RTA_PRIORITY, prio);
 
-	if (rtnl_talk(rth, &req.n, 0, 0, NULL, NULL, NULL, 0) < 0)
+	if (rtnl_talk(rth, &req.n, 0, 0, NULL, 0, NULL, NULL, 0) < 0)
 		r = -1;
 
+out:
 	net->rtnl_put(rth);
 
 	return r;
 }
 
-int __export ip6route_del(int ifindex, const struct in6_addr *dst, int pref_len, const struct in6_addr *gw, int proto, uint32_t prio)
+int __export ip6route_del(int ifindex, const struct in6_addr *dst, int pref_len, const struct in6_addr *gw, int proto, uint32_t prio, const char *vrf_name)
 {
 	struct ipaddr_req {
 		struct nlmsghdr n;
@@ -600,17 +723,27 @@ int __export ip6route_del(int ifindex, const struct in6_addr *dst, int pref_len,
 
 	memset(&req, 0, sizeof(req) - 4096);
 
+	uint32_t rt_table = RT_TABLE_MAIN;
+#ifdef HAVE_VRF
+	if (ipvrf_get_table(&rt_table, vrf_name) < 0) {
+		r = -1;
+		goto out;
+	}
+#endif
+
 	req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
 	req.n.nlmsg_flags = NLM_F_REQUEST;
 	req.n.nlmsg_type = RTM_DELROUTE;
 	req.i.rtm_family = AF_INET6;
-	req.i.rtm_table = RT_TABLE_MAIN;
+	req.i.rtm_table = rt_table;
 	req.i.rtm_scope = RT_SCOPE_UNIVERSE;
 	req.i.rtm_protocol = proto;
 	req.i.rtm_type = RTN_UNICAST;
 	req.i.rtm_dst_len = pref_len;
 
 	addattr_l(&req.n, sizeof(req), RTA_DST, dst, sizeof(*dst));
+	if (rt_table != RT_TABLE_MAIN)
+		addattr32(&req.n, sizeof(req), RTA_TABLE, rt_table);
 	if (ifindex)
 		addattr32(&req.n, sizeof(req), RTA_OIF, ifindex);
 	if (gw)
@@ -618,9 +751,10 @@ int __export ip6route_del(int ifindex, const struct in6_addr *dst, int pref_len,
 	if (prio)
 		addattr32(&req.n, sizeof(req), RTA_PRIORITY, prio);
 
-	if (rtnl_talk(rth, &req.n, 0, 0, NULL, NULL, NULL, 0) < 0)
+	if (rtnl_talk(rth, &req.n, 0, 0, NULL, 0, NULL, NULL, 0) < 0)
 		r = -1;
 
+out:
 	net->rtnl_put(rth);
 
 	return r;
@@ -651,7 +785,7 @@ int __export ip6addr_add(int ifindex, struct in6_addr *addr, int prefix_len)
 
 	addattr_l(&req.n, sizeof(req), IFA_ADDRESS, addr, 16);
 
-	if (rtnl_talk(rth, &req.n, 0, 0, NULL, NULL, NULL, 0) < 0)
+	if (rtnl_talk(rth, &req.n, 0, 0, NULL, 0, NULL, NULL, 0) < 0)
 		r = -1;
 
 	net->rtnl_put(rth);
@@ -685,7 +819,7 @@ int __export ip6addr_add_peer(int ifindex, struct in6_addr *addr, struct in6_add
 	addattr_l(&req.n, sizeof(req), IFA_LOCAL, addr, 16);
 	addattr_l(&req.n, sizeof(req), IFA_ADDRESS, peer, 16);
 
-	if (rtnl_talk(rth, &req.n, 0, 0, NULL, NULL, NULL, 0) < 0)
+	if (rtnl_talk(rth, &req.n, 0, 0, NULL, 0, NULL, NULL, 0) < 0)
 		r = -1;
 
 	net->rtnl_put(rth);
@@ -717,7 +851,7 @@ int __export ip6addr_del(int ifindex, struct in6_addr *addr, int prefix_len)
 
 	addattr_l(&req.n, sizeof(req), IFA_ADDRESS, addr, 16);
 
-	if (rtnl_talk(rth, &req.n, 0, 0, NULL, NULL, NULL, 0) < 0)
+	if (rtnl_talk(rth, &req.n, 0, 0, NULL, 0, NULL, NULL, 0) < 0)
 		r = -1;
 
 	net->rtnl_put(rth);
@@ -760,7 +894,7 @@ in_addr_t __export iproute_get(in_addr_t dst, in_addr_t *gw)
 
 	addattr32(&req.n, 4096, RTA_DST, dst);
 
-	if (rtnl_talk(rth, &req.n, 0, 0, &req.n, NULL, NULL, 0) < 0) {
+	if (rtnl_talk(rth, &req.n, 0, 0, &req.n, sizeof(req), NULL, NULL, 0) < 0) {
 		log_error("failed to detect route to server\n");
 		goto out;
 	}
@@ -822,7 +956,7 @@ int __export iprule_add(uint32_t addr, int table)
 	if (table >= 256)
 		addattr32(&req.n, sizeof(req), FRA_TABLE, table);
 
-	if (rtnl_talk(rth, &req.n, 0, 0, NULL, NULL, NULL, 0) < 0)
+	if (rtnl_talk(rth, &req.n, 0, 0, NULL, 0, NULL, NULL, 0) < 0)
 		r = -1;
 
 	net->rtnl_put(rth);
@@ -859,7 +993,7 @@ int __export iprule_del(uint32_t addr, int table)
 	if (table >= 256)
 		addattr32(&req.n, sizeof(req), FRA_TABLE, table);
 
-	if (rtnl_talk(rth, &req.n, 0, 0, NULL, NULL, NULL, 0) < 0)
+	if (rtnl_talk(rth, &req.n, 0, 0, NULL, 0, NULL, NULL, 0) < 0)
 		r = -1;
 
 	net->rtnl_put(rth);

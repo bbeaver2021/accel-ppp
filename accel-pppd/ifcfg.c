@@ -38,7 +38,7 @@ static void devconf(struct ap_session *ses, const char *attr, const char *val)
 
 	sprintf(fname, "/proc/sys/net/ipv6/conf/%s/%s", ses->ifname, attr);
 	fd = open(fname, O_WRONLY);
-	if (!fd) {
+	if (fd < 0) {
 		log_ppp_error("failed to open '%s': %s\n", fname, strerror(errno));
 		return;
 	}
@@ -225,7 +225,7 @@ void __export ap_session_ifdown(struct ap_session *ses)
 
 		if (ses->ctrl->ppp) {
 			ifr6.ifr6_addr.s6_addr32[0] = htonl(0xfe800000);
-			*(uint64_t *)(ifr6.ifr6_addr.s6_addr + 8) = ses->ipv6->intf_id;
+			memcpy(ifr6.ifr6_addr.s6_addr + 8, &ses->ipv6->intf_id, sizeof(ses->ipv6->intf_id));
 			ifr6.ifr6_prefixlen = 64;
 			net->sock6_ioctl(SIOCDIFADDR, &ifr6);
 		}
@@ -234,7 +234,7 @@ void __export ap_session_ifdown(struct ap_session *ses)
 			if (!a->installed)
 				continue;
 			if (a->prefix_len > 64)
-				ip6route_del(ses->ifindex, &a->addr, a->prefix_len, NULL, 0, 0);
+				ip6route_del(ses->ifindex, &a->addr, a->prefix_len, NULL, 0, 0, ses->vrf_name);
 			else {
 				struct in6_addr addr;
 				memcpy(addr.s6_addr, &a->addr, 8);
@@ -257,8 +257,18 @@ int __export ap_session_rename(struct ap_session *ses, const char *ifname, int l
 
 	for (i = 0; i < len; i++) {
 		if (ifname[i] == '/') {
+			if (i == 0 || i >= (int)sizeof(ns_name)) {
+				log_ppp_error("invalid namespace name\n");
+				return -1;
+			}
+
 			memcpy(ns_name, ifname, i);
 			ns_name[i] = 0;
+
+			if (!strcmp(ns_name, ".") || !strcmp(ns_name, "..")) {
+				log_ppp_error("invalid namespace name\n");
+				return -1;
+			}
 
 			ns = ap_net_open_ns(ns_name);
 			if (!ns)
@@ -272,7 +282,7 @@ int __export ap_session_rename(struct ap_session *ses, const char *ifname, int l
 
 	if (len >= IFNAMSIZ) {
 		log_ppp_error("cannot rename interface (name is too long)\n");
-		return -1;
+		goto err_ns;
 	}
 
 	if (len) {
@@ -305,12 +315,12 @@ int __export ap_session_rename(struct ap_session *ses, const char *ifname, int l
 				r = net->sock_ioctl(SIOCGIFNAME, &ifr);
 				if (r < 0) {
 					log_ppp_error("failed to get new interface name: %s\n", strerror(errno));
-					return -1;
+					goto err_ns;
 				}
 				len = strnlen(ifr.ifr_name, IFNAMSIZ);
 				if (len >= IFNAMSIZ) {
 					log_ppp_error("cannot rename interface (name is too long)\n");
-					return -1;
+					goto err_ns;
 				}
 				ifr.ifr_name[len] = 0;
 				ifname = ifr.ifr_name;
@@ -329,6 +339,8 @@ int __export ap_session_rename(struct ap_session *ses, const char *ifname, int l
 			ns->release(ns);
 			return -1;
 		}
+		if (ses->net && ses->net != ns)
+			ses->net->release(ses->net);
 		ses->net = ns;
 		net = ns;
 
@@ -344,17 +356,31 @@ int __export ap_session_rename(struct ap_session *ses, const char *ifname, int l
 	}
 
 	return 0;
+
+err_ns:
+	if (ns)
+		ns->release(ns);
+	return -1;
 }
 
 #ifdef HAVE_VRF
 int __export ap_session_vrf(struct ap_session *ses, const char *vrf_name, int len)
 {
-	if (len == -1)
-		len = strlen(vrf_name);
-
 	int vrf_ifindex = 0;
+	char name[IFNAMSIZ];
+
+	if (len == -1)
+		len = vrf_name ? strnlen(vrf_name, IFNAMSIZ) : 0;
+	if (len < 0 || len >= IFNAMSIZ || (len && !vrf_name) ||
+	    (len && memchr(vrf_name, 0, len))) {
+		log_ppp_error("invalid vrf name\n");
+		return -1;
+	}
 
 	if (len) {
+		memcpy(name, vrf_name, len);
+		name[len] = 0;
+		vrf_name = name;
 		vrf_ifindex = ses->net->get_ifindex(vrf_name);
 		if (vrf_ifindex < 0) {
 			log_ppp_error("vrf '%s' not found\n", vrf_name);

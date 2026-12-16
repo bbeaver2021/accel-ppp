@@ -5,43 +5,24 @@
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <netinet/in.h>
-#include "linux_ppp.h"
 
-#include "crypto.h"
+
+#include "linux_ppp.h"
 
 #include "log.h"
 #include "backup.h"
 #include "ap_session_backup.h"
 #include "iputils.h"
+#include "utils.h"
 
 #include "radius_p.h"
 
 #include "memdebug.h"
 
-#ifndef max
-#define max(x,y) ((x) > (y) ? (x) : (y))
-#endif
-
 #define INTERIM_SAFE_TIME 10
-
-static int req_set_RA(struct rad_req_t *req, const char *secret)
-{
-	MD5_CTX ctx;
-
-	if (rad_packet_build(req->pack, req->RA))
-		return -1;
-
-	MD5_Init(&ctx);
-	MD5_Update(&ctx, req->pack->buf, req->pack->len);
-	MD5_Update(&ctx, secret, strlen(secret));
-	MD5_Final(req->pack->buf + 4, &ctx);
-
-	return 0;
-}
 
 static int req_set_stat(struct rad_req_t *req, struct ap_session *ses)
 {
-	struct rtnl_link_stats64 stats;
 	struct timespec ts;
 	int ret = 0;
 
@@ -50,15 +31,15 @@ static int req_set_stat(struct rad_req_t *req, struct ap_session *ses)
 	else
 		clock_gettime(CLOCK_MONOTONIC, &ts);
 
-	if (ap_session_read_stats(ses, &stats) == 0) {
-		rad_packet_change_int(req->pack, NULL, "Acct-Input-Octets", (int) (stats.rx_bytes & UINT32_MAX));
-		rad_packet_change_int(req->pack, NULL, "Acct-Output-Octets", (int) (stats.tx_bytes & UINT32_MAX));
-		rad_packet_change_int(req->pack, NULL, "Acct-Input-Packets", (int) (stats.rx_packets & UINT32_MAX));
-		rad_packet_change_int(req->pack, NULL, "Acct-Output-Packets", (int) (stats.tx_packets & UINT32_MAX));
-		rad_packet_change_int(req->pack, NULL, "Acct-Input-Gigawords", (int) (stats.rx_bytes >> (sizeof(uint32_t) * 8)));
-		rad_packet_change_int(req->pack, NULL, "Acct-Output-Gigawords", (int) (stats.tx_bytes >> (sizeof(uint32_t) * 8)));
-	} else
-		ret = -1;
+	if (!ses->terminating)
+		ret = ap_session_read_stats(ses, NULL);
+
+	rad_packet_change_int(req->pack, NULL, "Acct-Input-Octets", (int) (ses->acct_rx_bytes & UINT32_MAX));
+	rad_packet_change_int(req->pack, NULL, "Acct-Output-Octets", (int) (ses->acct_tx_bytes & UINT32_MAX));
+	rad_packet_change_int(req->pack, NULL, "Acct-Input-Packets", (int) (ses->acct_rx_packets & UINT32_MAX));
+	rad_packet_change_int(req->pack, NULL, "Acct-Output-Packets", (int) (ses->acct_tx_packets & UINT32_MAX));
+	rad_packet_change_int(req->pack, NULL, "Acct-Input-Gigawords", (int) (ses->acct_rx_bytes >> (sizeof(uint32_t) * 8)));
+	rad_packet_change_int(req->pack, NULL, "Acct-Output-Gigawords", (int) (ses->acct_tx_bytes >> (sizeof(uint32_t) * 8)));
 
 	rad_packet_change_int(req->pack, NULL, "Acct-Session-Time", ts.tv_sec - ses->start_time);
 
@@ -70,7 +51,7 @@ static void rad_acct_sent(struct rad_req_t *req, int res)
 	if (res)
 		return;
 
-	__sync_add_and_fetch(&req->serv->stat_interim_sent, 1);
+	rad_server_stat_interim_sent(req->serv);
 
 	if (!req->hnd.tpd)
 		triton_md_register_handler(req->rpd->ses->ctrl->ctx, &req->hnd);
@@ -88,8 +69,7 @@ static void rad_acct_recv(struct rad_req_t *req)
 	int dt = (req->reply->tv.tv_sec - req->pack->tv.tv_sec) * 1000 +
 		(req->reply->tv.tv_nsec - req->pack->tv.tv_nsec) / 1000000;
 
-	stat_accm_add(req->serv->stat_interim_query_1m, dt);
-	stat_accm_add(req->serv->stat_interim_query_5m, dt);
+	rad_server_stat_interim_query(req->serv, dt);
 
 	if (req->timeout.tpd)
 		triton_timer_del(&req->timeout);
@@ -109,9 +89,7 @@ static void rad_acct_timeout(struct triton_timer_t *t)
 	rad_server_req_exit(req);
 	rad_server_timeout(req->serv);
 
-	__sync_add_and_fetch(&req->serv->stat_interim_lost, 1);
-	stat_accm_add(req->serv->stat_interim_lost_1m, 1);
-	stat_accm_add(req->serv->stat_interim_lost_5m, 1);
+	rad_server_stat_interim_lost(req->serv);
 
 	if (conf_acct_timeout == 0) {
 		triton_timer_del(t);
@@ -155,7 +133,7 @@ static void rad_acct_interim_update(struct triton_timer_t *t)
 	struct timespec ts;
 	int force = 0;
 
-	if (rpd->acct_req->entry.next || rpd->acct_req->timeout.tpd)
+	if (rpd->acct_req->wakeup.func || rpd->acct_req->timeout.tpd)
 		return;
 
 	if (rpd->session_timeout.expire_tv.tv_sec &&
@@ -181,9 +159,6 @@ static void rad_acct_interim_update(struct triton_timer_t *t)
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	rpd->acct_req->ts = ts.tv_sec;
 	rpd->acct_req->pack->id++;
-
-	if (!rpd->acct_req->before_send)
-		req_set_RA(rpd->acct_req, rpd->acct_req->serv->secret);
 
 	rpd->acct_req->timeout.expire_tv.tv_sec = conf_timeout;
 	rpd->acct_req->try = 0;
@@ -215,8 +190,6 @@ static int rad_acct_before_send(struct rad_req_t *req)
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 
 	rad_packet_change_int(req->pack, NULL, "Acct-Delay-Time", ts.tv_sec - req->ts + conf_acct_delay_start);
-	req_set_RA(req, req->serv->secret);
-
 	return 0;
 }
 
@@ -227,7 +200,7 @@ static void rad_acct_start_sent(struct rad_req_t *req, int res)
 		return;
 	}
 
-	__sync_add_and_fetch(&req->serv->stat_acct_sent, 1);
+	rad_server_stat_acct_sent(req->serv);
 
 	if (!req->hnd.tpd)
 		triton_md_register_handler(req->rpd->ses->ctrl->ctx, &req->hnd);
@@ -246,8 +219,7 @@ static void rad_acct_start_recv(struct rad_req_t *req)
 	int dt = (req->reply->tv.tv_sec - req->pack->tv.tv_sec) * 1000 +
 					(req->reply->tv.tv_nsec - req->pack->tv.tv_nsec) / 1000000;
 
-	stat_accm_add(req->serv->stat_acct_query_1m, dt);
-	stat_accm_add(req->serv->stat_acct_query_5m, dt);
+	rad_server_stat_acct_query(req->serv, dt);
 
 	triton_timer_del(&req->timeout);
 
@@ -289,9 +261,7 @@ static void rad_acct_start_timeout(struct triton_timer_t *t)
 
 	rad_server_timeout(req->serv);
 
-	__sync_add_and_fetch(&req->serv->stat_acct_lost, 1);
-	stat_accm_add(req->serv->stat_acct_lost_1m, 1);
-	stat_accm_add(req->serv->stat_acct_lost_5m, 1);
+	rad_server_stat_acct_lost(req->serv);
 
 	if (req->before_send)
 		req->pack->id++;
@@ -314,8 +284,6 @@ static int __rad_acct_start(struct radius_pd_t *rpd)
 
 	if (conf_acct_delay_time)
 		req->before_send = rad_acct_before_send;
-	else if (req_set_RA(req, req->serv->secret))
-		goto out_err;
 
 	req->recv = rad_acct_start_recv;
 	req->timeout.expire = rad_acct_start_timeout;
@@ -370,11 +338,21 @@ static void rad_acct_stop_sent(struct rad_req_t *req, int res)
 				rpd->acct_req = NULL;
 		} else if (req->rpd)
 			rad_acct_stop_defer(req->rpd);
+		else {
+			/* deferred request: the timeout timer is one-shot and
+			 * nobody else references this request, re-arm it to
+			 * retry later, otherwise the request and its socket
+			 * leak */
+			if (req->timeout.tpd)
+				triton_timer_mod(&req->timeout, 0);
+			else
+				triton_timer_add(NULL, &req->timeout, 0);
+		}
 
 		return;
 	}
 
-	__sync_add_and_fetch(&req->serv->stat_acct_sent, 1);
+	rad_server_stat_acct_sent(req->serv);
 
 	if (!req->hnd.tpd)
 		triton_md_register_handler(req->rpd ? req->rpd->ses->ctrl->ctx : NULL, &req->hnd);
@@ -393,8 +371,7 @@ static void rad_acct_stop_recv(struct rad_req_t *req)
 	int dt = (req->reply->tv.tv_sec - req->pack->tv.tv_sec) * 1000 +
 					(req->reply->tv.tv_nsec - req->pack->tv.tv_nsec) / 1000000;
 
-	stat_accm_add(req->serv->stat_acct_query_1m, dt);
-	stat_accm_add(req->serv->stat_acct_query_5m, dt);
+	rad_server_stat_acct_query(req->serv, dt);
 
 	rad_req_free(req);
 
@@ -415,30 +392,42 @@ static void rad_acct_stop_timeout(struct triton_timer_t *t)
 		rad_server_timeout(req->serv);
 		rad_server_req_exit(req);
 
-		__sync_add_and_fetch(&req->serv->stat_acct_lost, 1);
-		stat_accm_add(req->serv->stat_acct_lost_1m, 1);
-		stat_accm_add(req->serv->stat_acct_lost_5m, 1);
+		rad_server_stat_acct_lost(req->serv);
 
 		if (req->before_send)
 			req->pack->id++;
 	}
 
-	if (req->try == conf_max_try) {
+	if (req->try >= conf_max_try) {
+		if (req->rpd)
+			req->rpd->acct_req = NULL;
 		rad_req_free(req);
 		return;
 	}
 
 	if (rad_req_send(req)) {
 		if (ap_shutdown) {
+			if (req->rpd)
+				req->rpd->acct_req = NULL;
 			rad_req_free(req);
 			return;
 		}
-		req->try = 0;
+		/* no server available at the moment; the timeout timer is
+		 * one-shot, re-arm it to retry later, otherwise the request
+		 * and its socket leak; failed attempts count towards
+		 * conf_max_try so the request is freed above eventually */
+		if (req->timeout.tpd)
+			triton_timer_mod(&req->timeout, 0);
+		else
+			triton_timer_add(req->rpd ? req->rpd->ses->ctrl->ctx : NULL, &req->timeout, 0);
 	}
 }
 
-static void start_deferred(struct rad_req_t *req)
+static void start_deferred(void *arg)
 {
+	struct rad_req_t *req = arg;
+
+	req->wakeup.func = NULL;
 	log_switch(triton_context_self(), NULL);
 	if (req->hnd.fd != -1) {
 		triton_md_register_handler(NULL, &req->hnd);
@@ -454,16 +443,16 @@ void rad_acct_stop_defer(struct radius_pd_t *rpd)
 {
 	struct rad_req_t *req = rpd->acct_req;
 
-	rad_server_req_cancel(req, 1);
-	if (req->hnd.tpd)
-		triton_md_unregister_handler(&req->hnd, 0);
+	rad_server_req_cancel(req);
 	rpd->acct_req = NULL;
 
 	req->rpd = NULL;
 	req->log = conf_verbose ? log_info1 : NULL;
 	req->timeout.expire = rad_acct_stop_timeout;
 
-	triton_context_call(NULL, (triton_event_func)start_deferred, req);
+	req->wakeup.func = start_deferred;
+	req->wakeup.arg = req;
+	triton_call_queue(NULL, &req->wakeup);
 }
 
 int rad_acct_stop(struct radius_pd_t *rpd)
@@ -475,7 +464,7 @@ int rad_acct_stop(struct radius_pd_t *rpd)
 		triton_timer_del(&rpd->acct_interim_timer);
 
 	if (req) {
-		rad_server_req_cancel(req, 1);
+		rad_server_req_cancel(req);
 
 		clock_gettime(CLOCK_MONOTONIC, &ts);
 		req->ts = ts.tv_sec;
@@ -529,10 +518,9 @@ int rad_acct_stop(struct radius_pd_t *rpd)
 
 	rad_packet_change_val(req->pack, NULL, "Acct-Status-Type", "Stop");
 	req_set_stat(req, rpd->ses);
-	req_set_RA(req, req->serv->secret);
 
 	req->recv = rad_acct_stop_recv;
-	req->timeout.expire = rad_acct_start_timeout;
+	req->timeout.expire = rad_acct_stop_timeout;
 	req->timeout.expire_tv.tv_sec = conf_timeout;
 	req->sent = rad_acct_stop_sent;
 	req->log = conf_verbose ? log_ppp_info1 : NULL;
@@ -544,4 +532,3 @@ int rad_acct_stop(struct radius_pd_t *rpd)
 
 	return 0;
 }
-

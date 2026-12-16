@@ -24,14 +24,11 @@
 #include "ipdb.h"
 #include "radius.h"
 #include "dhcp_attr_defs.h"
+#include "utils.h"
 
 #include "dhcpv4.h"
 
 #define BUF_SIZE 4096
-
-#ifndef max
-#define max(x,y) ((x) > (y) ? (x) : (y))
-#endif
 
 struct dhcpv4_relay_ctx {
 	struct list_head entry;
@@ -349,22 +346,25 @@ static int dhcpv4_parse_packet(struct dhcpv4_packet *pack, int len)
 
 		list_add_tail(&opt->entry, &pack->options);
 
+	}
+
+	if (dhcpv4_check_options(pack))
+		return -1;
+
+	list_for_each_entry(opt, &pack->options, entry) {
 		if (opt->type == 53)
 			pack->msg_type = opt->data[0];
 		else if (opt->type == 82)
 			pack->relay_agent = opt;
-		else if (opt->type == 62)
+		else if (opt->type == 61)
 			pack->client_id = opt;
 		else if (opt->type == 50)
-			pack->request_ip = *(uint32_t *)opt->data;
+			memcpy(&pack->request_ip, opt->data, sizeof(pack->request_ip));
 		else if (opt->type == 54)
-			pack->server_id = *(uint32_t *)opt->data;
+			memcpy(&pack->server_id, opt->data, sizeof(pack->server_id));
 	}
 
 	if (pack->msg_type == 0 || pack->msg_type > 8)
-		return -1;
-
-	if (dhcpv4_check_options(pack))
 		return -1;
 
 	pack->ptr = ptr;
@@ -470,6 +470,9 @@ int dhcpv4_packet_insert_opt82(struct dhcpv4_packet *pack, const char *agent_cir
 	int r;
 	struct in_addr link_select = {0};
 
+	if (pack->ptr <= pack->data || pack->ptr[-1] != 255)
+		return -1;
+
 	pack->ptr--;
 
 	opt82_len = len1 + 2;
@@ -506,9 +509,14 @@ int dhcpv4_packet_insert_opt82(struct dhcpv4_packet *pack, const char *agent_cir
 	r = dhcpv4_packet_add_opt(pack, 82, data, opt82_len);
 	_free(data);
 
+	if (r) {
+		*pack->ptr++ = 255;
+		return r;
+	}
+
 	*pack->ptr++ = 255;
 
-	return r;
+	return 0;
 }
 
 static int dhcpv4_read(struct triton_md_handler_t *h)
@@ -725,7 +733,11 @@ int dhcpv4_packet_add_opt(struct dhcpv4_packet *pack, int type, const void *data
 {
 	struct dhcpv4_option *opt;
 
-	if (pack->data + BUF_SIZE - pack->ptr < 2 + len)
+	if (len < 0 || len > 255)
+		return -1;
+
+	/* Keep one byte for the trailing 0xff end option. */
+	if (pack->data + BUF_SIZE - pack->ptr < 2 + len + 1)
 		return -1;
 
 	opt = mempool_alloc(opt_pool);
@@ -933,6 +945,7 @@ void dhcpv4_send_notify(struct dhcpv4_serv *serv, struct dhcpv4_packet *req, uns
 {
 	struct dhcpv4_packet *pack = dhcpv4_packet_alloc();
 	uint8_t opt[8 + ETH_ALEN];
+	uint32_t value;
 
 	if (!pack) {
 		log_emerg("out of memory\n");
@@ -946,8 +959,10 @@ void dhcpv4_send_notify(struct dhcpv4_serv *serv, struct dhcpv4_packet *req, uns
 	pack->hdr->siaddr = 0;
 	pack->hdr->giaddr = 0;
 
-	*(uint32_t *)opt = htonl(ACCEL_PPP_MAGIC);
-	*(uint32_t *)(opt + 4) = htonl(weight);
+	value = htonl(ACCEL_PPP_MAGIC);
+	memcpy(opt, &value, sizeof(value));
+	value = htonl(weight);
+	memcpy(opt + sizeof(value), &value, sizeof(value));
 	memcpy(opt + 8, serv->hwaddr, ETH_ALEN);
 
 	dhcpv4_packet_add_opt_u8(pack, 53, DHCPDISCOVER);
@@ -1100,8 +1115,8 @@ int dhcpv4_relay_send(struct dhcpv4_relay *relay, struct dhcpv4_packet *request,
 	if (server_id) {
 		opt = dhcpv4_packet_find_opt(request, 54);
 		if (opt) {
-			_server_id = *(uint32_t *)opt->data;
-			*(uint32_t *)opt->data = server_id;
+			memcpy(&_server_id, opt->data, sizeof(_server_id));
+			memcpy(opt->data, &server_id, sizeof(server_id));
 		}
 	}
 
@@ -1123,7 +1138,7 @@ int dhcpv4_relay_send(struct dhcpv4_relay *relay, struct dhcpv4_packet *request,
 	request->hdr->giaddr = giaddr;
 
 	if (opt)
-		*(uint32_t *)opt->data = _server_id;
+		memcpy(opt->data, &_server_id, sizeof(_server_id));
 
 	if (n != len)
 		return -1;
@@ -1165,15 +1180,14 @@ int dhcpv4_relay_send_release(struct dhcpv4_relay *relay, uint8_t *chaddr, uint3
 
 	if (relay_agent && dhcpv4_packet_add_opt(pack, 82, relay_agent->data, relay_agent->len))
 		goto out_err;
-	else if (!relay_agent && (agent_remote_id || link_selection)) {
-		pack->ptr++;
-		if (dhcpv4_packet_insert_opt82(pack, agent_circuit_id, agent_remote_id,
-                                               link_selection))
-			goto out_err;
-		pack->ptr--;
-	}
 
-	*pack->ptr++ = 255;
+	if (!relay_agent && (agent_remote_id || link_selection)) {
+		*pack->ptr++ = 255;
+		if (dhcpv4_packet_insert_opt82(pack, agent_circuit_id, agent_remote_id,
+					       link_selection))
+			goto out_err;
+	} else
+		*pack->ptr++ = 255;
 
 	len = pack->ptr - pack->data;
 
@@ -1312,6 +1326,8 @@ struct dhcpv4_packet *dhcpv4_clone_radius(struct rad_packet_t *rad)
 
 		while (!list_empty(&opt->list)) {
 			next = list_entry(opt->list.next, typeof(*next), entry);
+			if (opt->len + next->len > 255)
+				goto out;
 			memcpy(ptr, next->data, next->len);
 			opt->len += next->len;
 			ptr += next->len;

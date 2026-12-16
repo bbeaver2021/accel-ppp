@@ -10,7 +10,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 
-#include "crypto.h"
+#include <openssl/md5.h>
 
 #include "triton.h"
 #include "events.h"
@@ -146,16 +146,16 @@ static void disconnect_request(struct radius_pd_t *rpd)
 }
 
 #ifdef HAVE_VRF
-int rad_update_vrf(struct radius_pd_t *rpd, const char *vrf_name)
+static int rad_update_vrf(struct radius_pd_t *rpd, const char *vrf_name, int len)
 {
-	if (*vrf_name == '0') {
+	if (len == 1 && *vrf_name == '0') {
 		// Delete interface from VRF
 		if (!ap_session_vrf(rpd->ses, NULL, 0))
 			return 1;
 	}
 	else {
 		// Add interface to VRF
-		if(!ap_session_vrf(rpd->ses, vrf_name, -1))
+		if(!ap_session_vrf(rpd->ses, vrf_name, len))
 			return 1;
 	}
 
@@ -215,7 +215,7 @@ static void coa_request(struct radius_pd_t *rpd)
 #ifdef HAVE_VRF
 		attr = rad_packet_find_attr(rpd->dm_coa_req, "Accel-PPP", "Accel-VRF-Name");
 		if (attr){
-			if(!rad_update_vrf(rpd, attr->val.string)){
+			if(!rad_update_vrf(rpd, attr->val.string, attr->len)){
 				goto out;
 			}
 		}
@@ -265,6 +265,15 @@ static int dm_coa_read(struct triton_md_handler_t *h)
 		if (conf_verbose) {
 			log_debug("recv ");
 			rad_packet_print(pack, NULL, log_debug);
+		}
+
+		if (rad_dae_src_check(addr.sin_addr.s_addr)) {
+			char ipbuf[INET_ADDRSTRLEN];
+			const char *ipstr;
+
+			ipstr = inet_ntop(AF_INET, &addr.sin_addr, ipbuf, sizeof(ipbuf));
+			log_warn("radius:dm_coa: source %s not allowed\n", ipstr ? ipstr : "unknown");
+			goto out_err_no_reply;
 		}
 
 		if (dm_coa_check_RA(pack, conf_dm_coa_secret)) {

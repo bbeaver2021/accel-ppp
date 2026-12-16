@@ -1,6 +1,7 @@
 #ifndef TRITON_H
 #define TRITON_H
 
+#include <stddef.h>
 #include <time.h>
 #include <sys/time.h>
 #include <stdint.h>
@@ -13,6 +14,16 @@ struct triton_context_t
 	void (*close)(struct triton_context_t*);
 	void (*free)(struct triton_context_t*);
 	void (*before_switch)(struct triton_context_t *ctx, void *arg);
+};
+
+/* Zero-initialize caller-owned calls. Queue once and cancel from the
+ * destination context before reusing or freeing a pending call. */
+struct triton_call_t
+{
+	struct list_head entry; /* Triton private */
+	int pooled;             /* Triton private */
+	void (*func)(void *);
+	void *arg;
 };
 
 struct triton_md_handler_t
@@ -55,8 +66,8 @@ struct conf_sect_t
 
 struct triton_stat_t
 {
-	unsigned int mempool_allocated;
-	unsigned int mempool_available;
+	uint64_t mempool_allocated;
+	uint64_t mempool_available;
 	unsigned int thread_count;
 	unsigned int thread_active;
 	unsigned int context_count;
@@ -70,7 +81,9 @@ struct triton_stat_t
 	unsigned int cpu;
 };
 
-extern struct triton_stat_t triton_stat;
+void triton_stat_get(struct triton_stat_t *stat);
+time_t triton_stat_start_time(void);
+unsigned int triton_stat_cpu(void);
 int triton_context_register(struct triton_context_t *, void *arg);
 void triton_context_unregister(struct triton_context_t *);
 void triton_context_set_priority(struct triton_context_t *, int);
@@ -78,6 +91,8 @@ void triton_context_schedule(void);
 void triton_context_wakeup(struct triton_context_t *);
 int triton_context_call(struct triton_context_t *, void (*func)(void *), void *arg);
 void triton_cancel_call(struct triton_context_t *, void (*func)(void *));
+void triton_call_queue(struct triton_context_t *, struct triton_call_t *);
+void triton_call_cancel(struct triton_context_t *, struct triton_call_t *);
 struct triton_context_t *triton_context_self(void);
 
 #define MD_MODE_READ 1
@@ -102,7 +117,7 @@ void triton_event_fire(int ev_id, void *arg);
 
 struct conf_sect_t *conf_get_section(const char *name);
 char *conf_get_opt(const char *sect, const char *name);
-void triton_conf_reload(void (*notify)(int));
+int triton_conf_reload(void (*notify)(int, void *), void *arg);
 
 void triton_collect_cpu_usage(void);
 void triton_stop_collect_cpu_usage(void);
@@ -139,13 +154,6 @@ void triton_terminate(void);
 #define __unused __attribute__((unused))
 
 #define barrier() asm volatile ("" ::: "memory")
-
-#undef offsetof
-#ifdef __compiler_offsetof
-#define offsetof(TYPE,MEMBER) __compiler_offsetof(TYPE,MEMBER)
-#else
-#define offsetof(TYPE, MEMBER) ((size_t) &((TYPE *)0)->MEMBER)
-#endif
 
 #define container_of(ptr, type, member) ({			\
 	const typeof( ((type *)0)->member ) *__mptr = (ptr);	\

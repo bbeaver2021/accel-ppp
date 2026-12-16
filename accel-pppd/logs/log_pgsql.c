@@ -1,3 +1,13 @@
+/*
+ * DEPRECATED
+ *
+ * This module is scheduled for removal in a future release. It is built
+ * only when the deprecated LOG_PGSQL_DEPRECATED build flag is given.
+ * If you depend on it, please object at
+ * https://github.com/accel-ppp/accel-ppp/issues, otherwise it will be
+ * deleted.
+ */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +19,7 @@
 #include "log.h"
 #include "list.h"
 #include "ap_session.h"
+#include "utils.h"
 
 #include "memdebug.h"
 
@@ -42,35 +53,38 @@ static int need_close;
 
 static void unpack_msg(struct log_msg_t *msg)
 {
-	struct log_chunk_t *chunk;
-	int pos = 0;
+	int pos = log_unpack_msg(msg, log_buf, LOG_MAX_SIZE);
 
-	list_for_each_entry(chunk, msg->chunks, entry) {
-		memcpy(log_buf + pos, chunk->msg, chunk->len);
-		pos += chunk->len;
-	}
-	if (pos > 1)
-		log_buf[pos - 1] = 0;
-	else
-		log_buf[0] = 0;
+	/* a line cut to fit the buffer has lost its newline */
+	if (pos && log_buf[pos - 1] == '\n')
+		pos--;
+	log_buf[pos] = 0;
 }
 
 static void set_hdr(struct log_msg_t *msg, struct ap_session *ses)
 {
+	const char *username = ses && ses->username ? ses->username : "";
+	const char *sessionid = ses && ses->username ? ses->sessionid : "";
 	struct tm tm;
+	int pos, len, avail;
 
 	localtime_r(&msg->timestamp.tv_sec, &tm);
 
 	strftime(msg->hdr->msg, LOG_CHUNK_SIZE, "%Y-%m-%d %H:%M:%S", &tm);
-	msg->hdr->len = strlen(msg->hdr->msg) + 1;
-	if (ses && ses->username) {
-		strcpy(msg->hdr->msg + msg->hdr->len, ses->username);
-		msg->hdr->len += strlen(ses->username) + 1;
-		strcpy(msg->hdr->msg + msg->hdr->len, ses->sessionid);
-		msg->hdr->len += strlen(ses->sessionid) + 1;
-	} else
-		memset(msg->hdr->msg + msg->hdr->len, 0, 2);
+	pos = strlen(msg->hdr->msg) + 1;
 
+	/* username is peer supplied and may be up to 255 bytes long,
+	 * truncate it to what is left of the chunk, keeping one byte
+	 * for the terminator of the sessionid */
+	avail = LOG_CHUNK_SIZE - pos - 1;
+	len = snprintf(msg->hdr->msg + pos, avail, "%s", username);
+	pos += min(len, avail - 1) + 1;
+
+	avail = LOG_CHUNK_SIZE - pos;
+	len = snprintf(msg->hdr->msg + pos, avail, "%s", sessionid);
+	pos += min(len, avail - 1) + 1;
+
+	msg->hdr->len = pos;
 }
 
 static void write_next_msg(void)
@@ -87,8 +101,10 @@ static void write_next_msg(void)
 		spin_unlock(&queue_lock);
 		if (need_close) {
 			triton_md_unregister_handler(&pgsql_hnd, 0);
-			PQfinish(conn);
-			conn = NULL;
+			if (conn) {
+				PQfinish(conn);
+				conn = NULL;
+			}
 			triton_context_unregister(&pgsql_ctx);
 		}
 		return;
@@ -129,11 +145,13 @@ static int pgsql_check_ready(struct triton_md_handler_t *h)
 		log_emerg("log_pgsql: %s\n", PQerrorMessage(conn));
 		if (PQstatus(conn) == CONNECTION_BAD) {
 			PQfinish(conn);
+			conn = NULL;
 			start_connect();
+			return 0;
 		}
 	}
 
-	if (PQisBusy(conn))
+	if (!conn || PQisBusy(conn))
 		return 0;
 
 	while (1) {
@@ -219,6 +237,7 @@ static int wait_connect(struct triton_md_handler_t *h)
 			log_emerg("log_pgsql: %s\n", err_msg);
 			triton_md_disable_handler(h, MD_MODE_READ | MD_MODE_WRITE);
 			PQfinish(conn);
+			conn = NULL;
 			h->read = NULL;
 			h->write = NULL;
 			if (!connect_timer.tpd)
@@ -268,8 +287,10 @@ static void pgsql_close(struct triton_context_t *ctx)
 	spin_lock(&queue_lock);
 	if (sleeping) {
 		triton_md_unregister_handler(&pgsql_hnd, 0);
-		PQfinish(conn);
-		conn = NULL;
+		if (conn) {
+			PQfinish(conn);
+			conn = NULL;
+		}
 		triton_context_unregister(&pgsql_ctx);
 	} else
 		need_close = 1;
@@ -283,6 +304,9 @@ static struct log_target_t target = {
 static void init(void)
 {
 	char *opt;
+
+	log_warn("log_pgsql: this module is deprecated and is scheduled for removal,"
+		 " please object at https://github.com/accel-ppp/accel-ppp/issues if you need it\n");
 
 	spinlock_init(&queue_lock);
 

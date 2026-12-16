@@ -16,6 +16,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - distro: Ubuntu-26.04
+            image: https://cloud-images.ubuntu.com/resolute/current/resolute-server-cloudimg-amd64v3.img
+            untar: false
+            format: qcow2
+
           - distro: Ubuntu-24.04
             image: https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img
             untar: false
@@ -33,11 +38,6 @@ jobs:
 
           - distro: Debian12
             image: https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-generic-amd64.tar.xz
-            untar: true
-            format: raw
-
-          - distro: Debian11
-            image: https://cdimage.debian.org/images/cloud/bullseye/latest/debian-11-generic-amd64.tar.xz
             untar: true
             format: raw
 
@@ -127,7 +127,8 @@ jobs:
         run: >
           ssh -i ssh-key -p2222 user@localhost "cd accel-ppp &&
           mkdir build && cd build &&
-          cmake -DBUILD_IPOE_DRIVER=TRUE -DBUILD_VLAN_MON_DRIVER=TRUE -DCMAKE_INSTALL_PREFIX=/usr 
+          cmake -DBUILD_IPOE_DRIVER=TRUE -DBUILD_VLAN_MON_DRIVER=TRUE -DBUILD_PPPOSEQ_DRIVER=TRUE 
+          -DCMAKE_INSTALL_PREFIX=/usr 
           -DKDIR=/usr/src/linux-headers-\`uname -r\` 
           -DLUA=TRUE -DSHAPER=TRUE -DRADIUS=TRUE .. &&
           make && sudo make install"
@@ -144,6 +145,7 @@ jobs:
           sudo dmesg"
 
       - name: Insert ipoe kernel module
+        if: ${{ always() }}
         run: >
           ssh -i ssh-key -p2222 user@localhost "cd accel-ppp &&
           sudo insmod build/drivers/ipoe/driver/ipoe.ko &&
@@ -162,21 +164,38 @@ jobs:
           sudo dmesg"
 
       - name: Insert vlan_mon kernel module
+        if: ${{ always() }}
         run: >
           ssh -i ssh-key -p2222 user@localhost "cd accel-ppp &&
           sudo insmod build/drivers/vlan_mon/driver/vlan_mon.ko &&
           lsmod | grep vlan_mon"
 
+      - name: Insert ppposeq kernel module
+        if: ${{ always() }}
+        run: >
+          ssh -i ssh-key -p2222 user@localhost "cd accel-ppp &&
+          sudo modprobe pppox && sudo insmod build/drivers/ppposeq/driver/ppposeq.ko &&
+          lsmod | grep ppposeq"
+
       - name: Run tests (all)
         timeout-minutes: 5
         run: >
-          ssh -i ssh-key -p2222 user@localhost "cd accel-ppp/tests && 
+          ssh -i ssh-key -p2222 user@localhost "cd accel-ppp/tests &&
           sudo python3 -m pytest -Wall --order-dependencies -v"
       - name: Display processes and dmesg after tests
         if: ${{ always() }}
         run: >
-          ssh -i ssh-key -p2222 user@localhost "ps aux | grep accel- && 
+          ssh -i ssh-key -p2222 user@localhost "ps aux | grep accel- &&
           sudo dmesg"
+
+      - name: Check dmesg for kernel issues
+        if: ${{ always() }}
+        run: |
+          ssh -i ssh-key -p2222 user@localhost "sudo dmesg" > /tmp/dmesg.log
+          if grep -E 'WARNING: CPU:|BUG:|Oops:|kernel panic|general protection fault|KASAN|UBSAN:|soft lockup|hard LOCKUP|INFO: task .+ blocked|Bad page state|invalid opcode' /tmp/dmesg.log; then
+            echo "::error::Kernel issues detected in dmesg"
+            exit 1
+          fi
 
   Test-in-Alpine:
     #if: ${{ false }} # disable for now
@@ -256,7 +275,8 @@ jobs:
         run: >
           ssh -i ssh-key -p2222 alpine@localhost "cd accel-ppp &&
           mkdir build && cd build &&
-          cmake -DBUILD_IPOE_DRIVER=TRUE -DBUILD_VLAN_MON_DRIVER=TRUE -DCMAKE_INSTALL_PREFIX=/usr 
+          cmake -DBUILD_IPOE_DRIVER=TRUE -DBUILD_VLAN_MON_DRIVER=TRUE -DBUILD_PPPOSEQ_DRIVER=TRUE 
+          -DCMAKE_INSTALL_PREFIX=/usr 
           -DKDIR=/usr/src/linux-headers-\`uname -r\` 
           -DLUA=TRUE -DSHAPER=TRUE -DRADIUS=TRUE .. &&
           make && doas make install"
@@ -273,6 +293,7 @@ jobs:
           doas dmesg"
 
       - name: Insert ipoe kernel module
+        if: ${{ always() }}
         run: >
           ssh -i ssh-key -p2222 alpine@localhost "cd accel-ppp &&
           doas insmod build/drivers/ipoe/driver/ipoe.ko &&
@@ -291,21 +312,38 @@ jobs:
           doas dmesg"
 
       - name: Insert vlan_mon kernel module
+        if: ${{ always() }}
         run: >
           ssh -i ssh-key -p2222 alpine@localhost "cd accel-ppp &&
           doas insmod build/drivers/vlan_mon/driver/vlan_mon.ko &&
           lsmod | grep vlan_mon"
 
+      - name: Insert ppposeq kernel module
+        if: ${{ always() }}
+        run: >
+          ssh -i ssh-key -p2222 alpine@localhost "cd accel-ppp &&
+          doas modprobe pppox && doas insmod build/drivers/ppposeq/driver/ppposeq.ko &&
+          lsmod | grep ppposeq"
+
       - name: Run tests (all)
         timeout-minutes: 5
         run: >
-          ssh -i ssh-key -p2222 alpine@localhost "cd accel-ppp/tests && 
+          ssh -i ssh-key -p2222 alpine@localhost "cd accel-ppp/tests &&
           doas python3 -m pytest -Wall --order-dependencies -v -m \"not chap_secrets\""
       - name: Display processes and dmesg after tests
         if: ${{ always() }}
         run: >
-          ssh -i ssh-key -p2222 alpine@localhost "ps aux | grep accel- && 
+          ssh -i ssh-key -p2222 alpine@localhost "ps aux | grep accel- &&
           doas dmesg"
+
+      - name: Check dmesg for kernel issues
+        if: ${{ always() }}
+        run: |
+          ssh -i ssh-key -p2222 alpine@localhost "doas dmesg" > /tmp/dmesg.log
+          if grep -E 'WARNING: CPU:|BUG:|Oops:|kernel panic|general protection fault|KASAN|UBSAN:|soft lockup|hard LOCKUP|INFO: task .+ blocked|Bad page state|invalid opcode' /tmp/dmesg.log; then
+            echo "::error::Kernel issues detected in dmesg"
+            exit 1
+          fi
 
 
   Test-in-GH:
@@ -342,26 +380,42 @@ jobs:
       - name: cmake
         working-directory: ./build
         run: >
-          cmake -DBUILD_IPOE_DRIVER=TRUE -DBUILD_VLAN_MON_DRIVER=TRUE -DCMAKE_INSTALL_PREFIX=/usr 
+          cmake -DBUILD_IPOE_DRIVER=TRUE -DBUILD_VLAN_MON_DRIVER=TRUE -DBUILD_PPPOSEQ_DRIVER=TRUE 
+          -DCMAKE_INSTALL_PREFIX=/usr 
           -DKDIR=/usr/src/linux-headers-`uname -r` 
           -DLUA=TRUE -DSHAPER=TRUE -DRADIUS=TRUE ..
+
+      - name: Test kernel module installation
+        working-directory: ./build
+        run: ctest --output-on-failure -R '^kernel-module-install$'
 
       - name: make && make install
         working-directory: ./build
         run: make && sudo make install
 
-      - name: Insert and check kernel modules (ipoe and vlan-mon)
+      - name: Insert and check kernel modules (ipoe, vlan-mon, ppposeq)
         # if: ${{ false }}
         run: |
           sudo insmod build/drivers/vlan_mon/driver/vlan_mon.ko
           sudo insmod build/drivers/ipoe/driver/ipoe.ko
+          sudo modprobe pppox && sudo insmod build/drivers/ppposeq/driver/ppposeq.ko
           lsmod | grep ipoe
           lsmod | grep vlan_mon
+          lsmod | grep ppposeq
 
       - name: Run tests
         timeout-minutes: 5
         working-directory: ./tests
         run: sudo python3 -m pytest -Wall --order-dependencies -v
+
+      - name: Check dmesg for kernel issues
+        if: ${{ always() }}
+        run: |
+          sudo dmesg | tee /tmp/dmesg.log
+          if grep -E 'WARNING: CPU:|BUG:|Oops:|kernel panic|general protection fault|KASAN|UBSAN:|soft lockup|hard LOCKUP|INFO: task .+ blocked|Bad page state|invalid opcode' /tmp/dmesg.log; then
+            echo "::error::Kernel issues detected in dmesg"
+            exit 1
+          fi
 
   Test-in-GH-Coverage:
     #if: ${{ false }} # disable for now
@@ -397,7 +451,8 @@ jobs:
       - name: cmake (with coverage)
         working-directory: ./build
         run: >
-          cmake -DBUILD_IPOE_DRIVER=TRUE -DBUILD_VLAN_MON_DRIVER=TRUE -DCMAKE_INSTALL_PREFIX=/usr 
+          cmake -DBUILD_IPOE_DRIVER=TRUE -DBUILD_VLAN_MON_DRIVER=TRUE -DBUILD_PPPOSEQ_DRIVER=TRUE 
+          -DCMAKE_INSTALL_PREFIX=/usr 
           -DKDIR=/usr/src/linux-headers-`uname -r` 
           -DLUA=TRUE -DSHAPER=TRUE -DRADIUS=TRUE 
           -DCMAKE_C_FLAGS="--coverage -O0" ..
@@ -406,25 +461,44 @@ jobs:
         working-directory: ./build
         run: make && sudo make install
 
-      - name: Insert and check kernel modules (ipoe and vlan-mon)
+      - name: Insert and check kernel modules (ipoe, vlan-mon, ppposeq)
         # if: ${{ false }}
         run: |
           sudo insmod build/drivers/vlan_mon/driver/vlan_mon.ko
           sudo insmod build/drivers/ipoe/driver/ipoe.ko
+          sudo modprobe pppox && sudo insmod build/drivers/ppposeq/driver/ppposeq.ko
           lsmod | grep ipoe
           lsmod | grep vlan_mon
+          lsmod | grep ppposeq
 
       - name: Run tests (for coverage report) (fail is ok)
         timeout-minutes: 5
         working-directory: ./tests
         run: sudo python3 -m pytest -Wall --order-dependencies -v || exit 0
 
+      - name: Check dmesg for kernel issues
+        if: ${{ always() }}
+        run: |
+          sudo dmesg | tee /tmp/dmesg.log
+          if grep -E 'WARNING: CPU:|BUG:|Oops:|kernel panic|general protection fault|KASAN|UBSAN:|soft lockup|hard LOCKUP|INFO: task .+ blocked|Bad page state|invalid opcode' /tmp/dmesg.log; then
+            echo "::error::Kernel issues detected in dmesg"
+            exit 1
+          fi
+
       - name: Generate coverage reports (default(txt), csv, html)
         run: |
           mkdir -p tests/report
-          gcovr --config=tests/gcovr.conf --output=tests/report/accel-ppp.txt
-          gcovr --config=tests/gcovr.conf --csv --output=tests/report/accel-ppp.csv
-          gcovr --config=tests/gcovr.conf --html --html-details --output=tests/report/accel-ppp.html
+          # gcov reports negative branch counters now and then (gcc bug 68080).
+          # gcovr 6 and later stop with a parse error unless told to carry on,
+          # older ones do not know the option at all, so ask before using it.
+          IGNORE=""
+          if gcovr --help 2>&1 | grep -q negative_hits; then
+            IGNORE="--gcov-ignore-parse-errors=negative_hits.warn_once_per_file"
+          fi
+          echo "gcovr `gcovr --version | head -1`, extra options: '$IGNORE'"
+          gcovr --config=tests/gcovr.conf $IGNORE --output=tests/report/accel-ppp.txt
+          gcovr --config=tests/gcovr.conf $IGNORE --csv --output=tests/report/accel-ppp.csv
+          gcovr --config=tests/gcovr.conf $IGNORE --html --html-details --output=tests/report/accel-ppp.html
 
       - name: Show default coverage report
         run: cat tests/report/accel-ppp.txt

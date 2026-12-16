@@ -4,6 +4,7 @@
 #include <stdarg.h>
 #include <errno.h>
 #include <string.h>
+#include <inttypes.h>
 #include <fcntl.h>
 #include <time.h>
 #include <termios.h>
@@ -19,10 +20,17 @@
 #include <sys/stat.h>
 #include "linux_ppp.h"
 
-#ifdef CRYPTO_OPENSSL
+/*
+ * Suppress OpenSSL 3.0 deprecation warnings for the DH API: it is deprecated
+ * but still functional, and still required for protocol compatibility. The
+ * project sets this for every target (see the top level CMakeLists.txt); it
+ * is repeated here because it only takes effect if it is defined before the
+ * first OpenSSL header is pulled in.
+ */
+#define OPENSSL_API_COMPAT 0x10100000L
 #include <openssl/ssl.h>
-#include <openssl/err.h> 
-#endif
+#include <openssl/dh.h>
+#include <openssl/err.h>
 
 #include "triton.h"
 #include "events.h"
@@ -38,16 +46,10 @@
 #include "memdebug.h"
 
 #include "proxy_prot.h"
+#include "sstp.h"
 #include "sstp_prot.h"
+#include "if_ppposeq.h"
 
-#ifndef min
-#define min(x,y) ((x) < (y) ? (x) : (y))
-#endif
-#ifndef max
-#define max(x,y) ((x) > (y) ? (x) : (y))
-#endif
-
-#define PPP_SYNC	0 /* buggy yet */
 #define PPP_BUF_SIZE	8192
 #define PPP_BUF_IOVEC	256
 #define PPP_F_ESCAPE	1
@@ -69,6 +71,20 @@ enum {
 	STATE_AUTHORIZED,
 	STATE_STARTED,
 	STATE_FINISHED,
+};
+
+enum {
+	HTTP_ERR_ALLOW = -1,
+	HTTP_ERR_DENY = 0,
+	HTTP_ERR_REDIRECT = 1,
+	HTTP_ERR_REDIRECT_APPEND = 2,
+};
+
+/* seqpacket needs the ppposeq module, async is the legacy pty path */
+enum {
+	PPP_MODE_AUTO = -1,
+	PPP_MODE_ASYNC = 0,
+	PPP_MODE_SEQPACKET = 1,
 };
 
 struct sockaddr_t {
@@ -102,9 +118,7 @@ struct buffer_t {
 struct sstp_stream_t {
 	union {
 		int fd;
-#ifdef CRYPTO_OPENSSL
 		SSL *ssl;
-#endif
 	};
 	ssize_t (*read)(struct sstp_stream_t *stream, void *buf, size_t count);
 	ssize_t (*recv)(struct sstp_stream_t *stream, void *buf, size_t count, int flags);
@@ -139,6 +153,7 @@ struct sstp_conn_t {
 
 	int ppp_state;
 	int ppp_flags;
+	int ppp_mode;
 	struct buffer_t *ppp_in;
 	struct list_head ppp_queue;
 
@@ -147,21 +162,23 @@ struct sstp_conn_t {
 	struct ap_ctrl ctrl;
 };
 
-static struct sstp_serv_t {
+struct sstp_serv_t {
 	struct triton_context_t ctx;
 	struct triton_md_handler_t hnd;
 
 	struct sockaddr_t addr;
 
-#ifdef CRYPTO_OPENSSL
 	SSL_CTX *ssl_ctx;
-#endif
-} serv;
+	struct sstp_stat_t stat;
+};
+
+static struct sstp_serv_t serv;
 
 static int conf_timeout = SSTP_NEGOTIOATION_TIMEOUT;
 static int conf_hello_interval = SSTP_HELLO_TIMEOUT;
 static int conf_verbose = 0;
 static int conf_ppp_max_mtu = 1452;
+static int conf_ppp_mode = PPP_MODE_AUTO;
 static const char *conf_ip_pool;
 static const char *conf_ipv6_pool;
 static const char *conf_dpv6_pool;
@@ -176,23 +193,51 @@ static struct hash_t conf_hash_sha1 = { .len = 0 };
 static struct hash_t conf_hash_sha256 = { .len = 0 };
 //static int conf_bypass_auth = 0;
 static const char *conf_hostname = NULL;
-static int conf_http_mode = -1;
+static int conf_http_mode = HTTP_ERR_ALLOW;
 static const char *conf_http_url = NULL;
 
 static mempool_t conn_pool;
 
-static unsigned int stat_starting;
-static unsigned int stat_active;
-
 static inline void sstp_queue(struct sstp_conn_t *conn, struct buffer_t *buf);
 static int sstp_send(struct sstp_conn_t *conn, struct buffer_t *buf);
 static inline void sstp_queue_deferred(struct sstp_conn_t *conn, struct buffer_t *buf);
-static int sstp_write(struct triton_md_handler_t *h);
 static int sstp_read_deferred(struct sstp_conn_t *conn);
 static int sstp_abort(struct sstp_conn_t *conn, int disconnect);
 static void sstp_disconnect(struct sstp_conn_t *conn);
 static int sstp_handler(struct sstp_conn_t *conn, struct buffer_t *buf);
 static int http_handler(struct sstp_conn_t *conn, struct buffer_t *buf);
+
+void __export sstp_stat_get(struct sstp_stat_t *stat)
+{
+	stat->starting = __atomic_load_n(&serv.stat.starting, __ATOMIC_RELAXED);
+	stat->active = __atomic_load_n(&serv.stat.active, __ATOMIC_RELAXED);
+}
+
+unsigned int __export sstp_stat_starting(void)
+{
+	return __atomic_load_n(&serv.stat.starting, __ATOMIC_RELAXED);
+}
+
+unsigned int __export sstp_stat_active(void)
+{
+	return __atomic_load_n(&serv.stat.active, __ATOMIC_RELAXED);
+}
+
+static void sstp_stat_inc(unsigned int *stat)
+{
+	__atomic_add_fetch(stat, 1, __ATOMIC_RELAXED);
+}
+
+static void sstp_stat_dec(unsigned int *stat)
+{
+	__atomic_sub_fetch(stat, 1, __ATOMIC_RELAXED);
+}
+
+static void sstp_stat_move(unsigned int *from, unsigned int *to)
+{
+	sstp_stat_dec(from);
+	sstp_stat_inc(to);
+}
 
 /*
  * FCS lookup table as calculated by genfcstab.
@@ -490,7 +535,6 @@ static struct sstp_stream_t *stream_init(int fd)
 
 /* ssl stream */
 
-#ifdef CRYPTO_OPENSSL
 static ssize_t ssl_stream_read(struct sstp_stream_t *stream, void *buf, size_t count)
 {
 	int ret, err;
@@ -586,7 +630,6 @@ error:
 	ssl_stream_free(stream);
 	return NULL;
 }
-#endif
 
 /* proxy */
 
@@ -831,7 +874,7 @@ static char *http_getvalue(char *line, const char *name, int len)
 	return sep ? line : NULL;
 }
 
-static int http_send_response(struct sstp_conn_t *conn, char *proto, char *status, char *headers)
+static int http_send_response(struct sstp_conn_t *conn, char *proto, char *status, char *headers, u_int64_t length)
 {
 	char datetime[sizeof("aaa, dd bbb yyyy HH:MM:SS GMT")];
 	char linebuf[1024], *line;
@@ -844,7 +887,12 @@ static int http_send_response(struct sstp_conn_t *conn, char *proto, char *statu
 		/* "Server: %s\r\n" */
 		"Date: %s\r\n"
 		"%s"
-		"\r\n", proto, status, /* "accel-ppp",*/ datetime, headers ? : "");
+		"Content-Length: %" PRIu64 "\r\n"
+		"Connection: %s\r\n"
+		"\r\n",
+		proto, status, /* "accel-ppp",*/ datetime,
+		headers ? : "",
+		length, length ? "keep-alive" : "close");
 	if (!buf) {
 		log_error("sstp: no memory\n");
 		return -1;
@@ -859,7 +907,7 @@ static int http_send_response(struct sstp_conn_t *conn, char *proto, char *statu
 		}
 	}
 
-	return sstp_send(conn, buf) || sstp_write(&conn->hnd);
+	return sstp_send(conn, buf);
 }
 
 static int http_recv_request(struct sstp_conn_t *conn, uint8_t *data, int len)
@@ -880,18 +928,18 @@ static int http_recv_request(struct sstp_conn_t *conn, uint8_t *data, int len)
 		log_ppp_info2("recv [HTTP <%s>]\n", line);
 
 	if (vstrsep(line, " ", &method, &request, &proto) < 3) {
-		if (conf_http_mode)
-			http_send_response(conn, "HTTP/1.1", "400 Bad Request", NULL);
+		if (conf_http_mode != HTTP_ERR_DENY)
+			http_send_response(conn, "HTTP/1.1", "400 Bad Request", NULL, 0);
 		return -1;
 	}
 	if (strncasecmp(proto, "HTTP/1", sizeof("HTTP/1") - 1) != 0) {
-		if (conf_http_mode)
-			http_send_response(conn, "HTTP/1.1", "400 Bad Request", NULL);
+		if (conf_http_mode != HTTP_ERR_DENY)
+			http_send_response(conn, "HTTP/1.1", "400 Bad Request", NULL, 0);
 		return -1;
 	}
 	if (strcasecmp(method, SSTP_HTTP_METHOD) != 0 && strcasecmp(method, "GET") != 0) {
-		if (conf_http_mode)
-			http_send_response(conn, proto, "501 Not Implemented", NULL);
+		if (conf_http_mode != HTTP_ERR_DENY)
+			http_send_response(conn, proto, "501 Not Implemented", NULL, 0);
 		return -1;
 	}
 
@@ -912,25 +960,24 @@ static int http_recv_request(struct sstp_conn_t *conn, uint8_t *data, int len)
 	}
 
 	if (host_error) {
-		if (conf_http_mode)
-			http_send_response(conn, proto, "404 Not Found", NULL);
+		if (conf_http_mode != HTTP_ERR_DENY)
+			http_send_response(conn, proto, "404 Not Found", NULL, 0);
 		return -1;
 	}
 
 	if (strcasecmp(method, SSTP_HTTP_METHOD) != 0 || strcasecmp(request, SSTP_HTTP_URI) != 0) {
 		if (conf_http_mode > 0) {
 			if (_asprintf(&line, "Location: %s%s\r\n",
-			    conf_http_url, (conf_http_mode == 2) ? request : "") < 0)
+			    conf_http_url, (conf_http_mode == HTTP_ERR_REDIRECT_APPEND) ? request : "") < 0)
 				return -1;
-			http_send_response(conn, proto, "301 Moved Permanently", line);
+			http_send_response(conn, proto, "301 Moved Permanently", line, 0);
 			_free(line);
-		} else if (conf_http_mode < 0)
-			http_send_response(conn, proto, "404 Not Found", NULL);
+		} else if (conf_http_mode == HTTP_ERR_ALLOW)
+			http_send_response(conn, proto, "404 Not Found", NULL, 0);
 		return -1;
 	}
 
-	return http_send_response(conn, proto, "200 OK",
-			"Content-Length: 18446744073709551615\r\n");
+	return http_send_response(conn, proto, "200 OK", NULL, -1);
 }
 
 static int http_handler(struct sstp_conn_t *conn, struct buffer_t *buf)
@@ -938,7 +985,7 @@ static int http_handler(struct sstp_conn_t *conn, struct buffer_t *buf)
 	static const char *table[] = { "\n\r\n", "\r\r\n", NULL };
 	const char **pptr;
 	uint8_t *ptr, *end = NULL;
-	int n, r;
+	int n;
 
 	if (conn->sstp_state != STATE_SERVER_CALL_DISCONNECTED)
 		return -1;
@@ -964,11 +1011,8 @@ static int http_handler(struct sstp_conn_t *conn, struct buffer_t *buf)
 	} else
 		n = end - buf->head;
 
-	r = http_recv_request(conn, buf->head, n);
-	if (r < 0)
+	if (http_recv_request(conn, buf->head, n) < 0)
 		return -1;
-	else if (r > 0)
-		return 1;
 	buf_pull(buf, n);
 
 	conn->sstp_state = STATE_SERVER_CONNECT_REQUEST_PENDING;
@@ -1010,23 +1054,11 @@ static int ppp_allocate_pty(int *master, int *slave, int flags)
 		goto error;
 	}
 
-#if PPP_SYNC
-	value = N_SYNC_PPP;
-#else
 	value = N_PPP;
-#endif
 	if (ioctl(sfd, TIOCSETD, &value) < 0) {
 		log_ppp_error("sstp: ppp: set pty line discipline: %s\n", strerror(errno));
 		goto error;
 	}
-
-#if PPP_SYNC
-	value = N_HDLC;
-	if (ioctl(mfd, TIOCSETD, &value) < 0) {
-		log_ppp_error("sstp: ppp: set pty line discipline: %s\n", strerror(errno));
-		goto error;
-	}
-#endif
 
 	if ((value = fcntl(mfd, F_GETFL)) < 0 || fcntl(mfd, F_SETFL, value | flags) < 0 ||
 	    (value = fcntl(sfd, F_GETFL)) < 0 || fcntl(sfd, F_SETFL, value | flags) < 0) {
@@ -1041,6 +1073,59 @@ static int ppp_allocate_pty(int *master, int *slave, int flags)
 error:
 	close(mfd);
 	close(sfd);
+	return -1;
+}
+
+/*
+ * ppposeq channel: the socket is both the ppp endpoint we exchange frames
+ * on and the fd establish_ppp() gets the channel from, as pppox_ioctl
+ * answers PPPIOCGCHAN on it. One datagram is one frame, so no framing.
+ */
+static int ppp_allocate_seq(int *master, int *slave, int flags)
+{
+	struct sockaddr_ppposeq sa = {
+		.sa_family = AF_PPPOX,
+		.sa_protocol = PX_PROTO_OSEQ,
+	};
+	int value, mfd, sfd;
+
+	mfd = socket(AF_PPPOX, SOCK_SEQPACKET, PX_PROTO_OSEQ);
+	if (mfd < 0) {
+		log_ppp_error("sstp: ppp: create socket: %s\n", strerror(errno));
+		return -1;
+	}
+
+	if (connect(mfd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+		log_ppp_error("sstp: ppp: connect socket: %s\n", strerror(errno));
+		goto error_mfd;
+	}
+
+	sfd = dup(mfd);
+	if (sfd < 0) {
+		log_ppp_error("sstp: ppp: dup socket: %s\n", strerror(errno));
+		goto error_mfd;
+	}
+
+	if (flags & O_CLOEXEC) {
+		fcntl(mfd, F_SETFD, fcntl(mfd, F_GETFD) | FD_CLOEXEC);
+		fcntl(sfd, F_SETFD, fcntl(sfd, F_GETFD) | FD_CLOEXEC);
+		flags &= ~O_CLOEXEC;
+	}
+
+	/* status flags are inherited by shared file descriptors */
+	if ((value = fcntl(mfd, F_GETFL)) < 0 || fcntl(mfd, F_SETFL, value | flags) < 0) {
+		log_ppp_error("sstp: ppp: set socket status flags: %s\n", strerror(errno));
+		goto error;
+	}
+
+	*master = mfd;
+	*slave = sfd;
+	return 0;
+
+error:
+	close(sfd);
+error_mfd:
+	close(mfd);
 	return -1;
 }
 
@@ -1077,18 +1162,16 @@ static void ppp_finished(struct ap_session *ses)
 	}
 }
 
-static int ppp_read(struct triton_md_handler_t *h)
+static int ppp_read_pty(struct triton_md_handler_t *h)
 {
 	struct sstp_conn_t *conn = container_of(h, typeof(*conn), ppp_hnd);
 	struct buffer_t *buf;
 	struct sstp_hdr *hdr;
 	uint8_t pppbuf[PPP_BUF_SIZE], *src;
 	int i, n;
-#if !PPP_SYNC
 	uint8_t byte;
 
 	buf = conn->ppp_in;
-#endif
 	while (1) {
 		n = read(h->fd, pppbuf, sizeof(pppbuf));
 		if (n < 0) {
@@ -1113,29 +1196,7 @@ static int ppp_read(struct triton_md_handler_t *h)
 		}
 
 		src = pppbuf;
-#if PPP_SYNC
-		while (n > 0) {
-			if (src[0] == PPP_ALLSTATIONS)
-				i = conn->ppp.mtu + 4 - (src[2] & 1);
-			else
-				i = conn->ppp.mtu + 2 - (src[0] & 1);
-			if (i > n)
-				i = n;
 
-			buf = alloc_buf(i + sizeof(*hdr));
-			if (!buf) {
-				log_ppp_error("sstp: ppp: no memory\n");
-				goto drop;
-			}
-			hdr = buf_put(buf, sizeof(*hdr));
-			buf_put_data(buf, src, i);
-			INIT_SSTP_DATA_HDR(hdr, buf->len);
-			sstp_queue(conn, buf);
-
-			n -= i;
-			src += i;
-		}
-#else
 		if (!buf) {
 		alloc:
 			conn->ppp_in = buf = alloc_buf(SSTP_MAX_PACKET_SIZE + PPP_FCSLEN);
@@ -1171,6 +1232,11 @@ static int ppp_read(struct triton_md_handler_t *h)
 			switch (byte) {
 			case PPP_FLAG:
 				if (buf->len <= PPP_FCSLEN || conn->ppp_flags) {
+					/* skip idle flag */
+					if (buf->len == 0 && conn->ppp_flags == 0)
+						break;
+					if (conf_verbose)
+						log_ppp_info2("sstp: ppp: read: malformed packet\n");
 					buf_set_length(buf, 0);
 					conn->ppp_flags = 0;
 					break;
@@ -1185,7 +1251,6 @@ static int ppp_read(struct triton_md_handler_t *h)
 				break;
 			}
 		}
-#endif
 	}
 	if (!list_empty(&conn->out_queue))
 		triton_md_enable_handler(&conn->hnd, MD_MODE_WRITE);
@@ -1196,7 +1261,65 @@ drop:
 	return 1;
 }
 
-static int ppp_write(struct triton_md_handler_t *h)
+static int ppp_read_seq(struct triton_md_handler_t *h)
+{
+	struct sstp_conn_t *conn = container_of(h, typeof(*conn), ppp_hnd);
+	struct buffer_t *buf;
+	struct sstp_hdr *hdr;
+	int n;
+
+	buf = conn->ppp_in;
+	while (1) {
+		if (!buf) {
+		alloc:
+			conn->ppp_in = buf = alloc_buf(conn->ppp.mtu ?
+					conn->ppp.mtu + PPP_HDRLEN + sizeof(*hdr) :
+					SSTP_MAX_PACKET_SIZE);
+			if (!buf) {
+				log_ppp_error("sstp: ppp: no memory\n");
+				goto drop;
+			}
+			buf_reserve(buf, sizeof(*hdr));
+		}
+
+		n = recv(h->fd, buf->tail, buf_tailroom(buf), MSG_TRUNC);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			if (errno == EAGAIN)
+				break;
+			log_ppp_error("sstp: ppp: recv: %s\n", strerror(errno));
+			goto drop;
+		} else if (n > buf_tailroom(buf)) {
+			if (conf_verbose)
+				log_ppp_info2("sstp: ppp: recv: too long packet\n");
+			continue;
+		}
+
+		switch (conn->sstp_state) {
+		case STATE_SERVER_CALL_CONNECTED_PENDING:
+		case STATE_SERVER_CALL_CONNECTED:
+			break;
+		default:
+			continue;
+		}
+
+		buf_put(buf, n);
+		hdr = buf_push(buf, sizeof(*hdr));
+		INIT_SSTP_DATA_HDR(hdr, buf->len);
+		sstp_queue(conn, buf);
+		goto alloc;
+	}
+	if (!list_empty(&conn->out_queue))
+		triton_md_enable_handler(&conn->hnd, MD_MODE_WRITE);
+	return 0;
+
+drop:
+	sstp_disconnect(conn);
+	return 1;
+}
+
+static int ppp_write_pty(struct triton_md_handler_t *h)
 {
 	struct sstp_conn_t *conn = container_of(h, typeof(*conn), ppp_hnd);
 	struct iovec iov[PPP_BUF_IOVEC];
@@ -1204,7 +1327,7 @@ static int ppp_write(struct triton_md_handler_t *h)
 	ssize_t n;
 	int i;
 
-	if (!list_empty(&conn->ppp_queue)) {
+	while (!list_empty(&conn->ppp_queue)) {
 		i = n = 0;
 		list_for_each_entry(buf, &conn->ppp_queue, entry) {
 			if (i < PPP_BUF_IOVEC && n < PPP_BUF_SIZE) {
@@ -1221,8 +1344,9 @@ static int ppp_write(struct triton_md_handler_t *h)
 				goto again;
 			if (errno == EAGAIN)
 				goto defer;
-			if (conf_verbose && errno != EPIPE)
-				log_ppp_info2("sstp: ppp: write: %s\n", strerror(errno));
+			if (errno == EPIPE)
+				goto drop;
+			log_ppp_error("sstp: ppp: write: %s\n", strerror(errno));
 			goto drop;
 		} else if (n == 0)
 			goto defer;
@@ -1236,9 +1360,43 @@ static int ppp_write(struct triton_md_handler_t *h)
 			list_del(&buf->entry);
 			free_buf(buf);
 		} while (n > 0);
+	}
+	triton_md_disable_handler(h, MD_MODE_WRITE);
+	return 0;
 
-		if (!list_empty(&conn->ppp_queue))
-			goto defer;
+defer:
+	triton_md_enable_handler(h, MD_MODE_WRITE);
+	return 0;
+
+drop:
+	triton_context_call(&conn->ctx, (triton_event_func)sstp_disconnect, conn);
+	return 1;
+}
+
+static int ppp_write_seq(struct triton_md_handler_t *h)
+{
+	struct sstp_conn_t *conn = container_of(h, typeof(*conn), ppp_hnd);
+	struct buffer_t *buf;
+	ssize_t n;
+
+	while (!list_empty(&conn->ppp_queue)) {
+		buf = list_first_entry(&conn->ppp_queue, typeof(*buf), entry);
+	again:
+		n = send(conn->ppp_hnd.fd, buf->head, buf->len, 0);
+		if (n < 0) {
+			if (errno == EINTR)
+				goto again;
+			if (errno == EAGAIN)
+				goto defer;
+			log_ppp_error("sstp: ppp: send: %s\n", strerror(errno));
+			goto drop;
+		} else if (n < buf->len) {
+			log_ppp_error("sstp: ppp: send: too short packet\n");
+			goto drop;
+		}
+
+		list_del(&buf->entry);
+		free_buf(buf);
 	}
 	triton_md_disable_handler(h, MD_MODE_WRITE);
 	return 0;
@@ -1486,13 +1644,25 @@ static int sstp_recv_msg_call_connect_request(struct sstp_conn_t *conn, struct s
 		return sstp_send_msg_call_connect_nak(conn);
 	}
 
-	if (ppp_allocate_pty(&master, &slave, O_CLOEXEC | O_NONBLOCK) < 0)
+	switch (conn->ppp_mode) {
+	case PPP_MODE_ASYNC:
+		if (ppp_allocate_pty(&master, &slave, O_CLOEXEC | O_NONBLOCK) < 0)
+			return -1;
+		conn->ppp_hnd.read = ppp_read_pty;
+		conn->ppp_hnd.write = ppp_write_pty;
+		break;
+	case PPP_MODE_SEQPACKET:
+		if (ppp_allocate_seq(&master, &slave, O_CLOEXEC | O_NONBLOCK) < 0)
+			return -1;
+		conn->ppp_hnd.read = ppp_read_seq;
+		conn->ppp_hnd.write = ppp_write_seq;
+		break;
+	default:
+		log_ppp_error("sstp: invalid ppp-mode\n");
 		return -1;
+	}
 
 	conn->ppp_hnd.fd = master;
-	conn->ppp_hnd.read = ppp_read;
-	conn->ppp_hnd.write = ppp_write;
-
 	triton_md_register_handler(&conn->ctx, &conn->ppp_hnd);
 	triton_md_enable_handler(&conn->ppp_hnd, MD_MODE_READ);
 
@@ -1504,8 +1674,7 @@ static int sstp_recv_msg_call_connect_request(struct sstp_conn_t *conn, struct s
 		goto error;
 
 	conn->sstp_state = STATE_SERVER_CALL_CONNECTED_PENDING;
-	__sync_sub_and_fetch(&stat_starting, 1);
-	__sync_add_and_fetch(&stat_active, 1);
+	sstp_stat_move(&serv.stat.starting, &serv.stat.active);
 	triton_event_fire(EV_CTRL_STARTED, &conn->ppp.ses);
 
 	conn->ppp_state = STATE_STARTING;
@@ -1532,12 +1701,10 @@ static int sstp_recv_msg_call_connected(struct sstp_conn_t *conn, struct sstp_ct
 	uint8_t hash;
 	unsigned int len;
 	struct npioctl np;
-#ifdef CRYPTO_OPENSSL
 	typeof(*msg) buf;
 	uint8_t md[EVP_MAX_MD_SIZE], *ptr;
 	const EVP_MD *evp;
 	unsigned int mdlen;
-#endif
 
 	if (conf_verbose)
 		log_ppp_info2("recv [SSTP SSTP_MSG_CALL_CONNECTED]\n");
@@ -1575,9 +1742,7 @@ static int sstp_recv_msg_call_connected(struct sstp_conn_t *conn, struct sstp_ct
 			log_ppp_error("sstp: invalid SHA256 Cert Hash\n");
 			return sstp_abort(conn, 0);
 		}
-#ifdef CRYPTO_OPENSSL
 		evp = EVP_sha256();
-#endif
 	} else if (hash & CERT_HASH_PROTOCOL_SHA1) {
 		len = SHA_DIGEST_LENGTH;
 		if (conf_hash_sha1.len == len &&
@@ -1585,9 +1750,7 @@ static int sstp_recv_msg_call_connected(struct sstp_conn_t *conn, struct sstp_ct
 			log_ppp_error("sstp: invalid SHA1 Cert Hash\n");
 			return sstp_abort(conn, 0);
 		}
-#ifdef CRYPTO_OPENSSL
 		evp = EVP_sha1();
-#endif
 	} else {
 		log_ppp_error("sstp: invalid Hash Protocol 0x%02x\n",
 				msg->attr.hash_protocol_bitmask);
@@ -1612,7 +1775,6 @@ static int sstp_recv_msg_call_connected(struct sstp_conn_t *conn, struct sstp_ct
 			return 0;
 		}
 
-#ifdef CRYPTO_OPENSSL
 		ptr = mempcpy(md, SSTP_CMK_SEED, SSTP_CMK_SEED_SIZE);
 		*ptr++ = len;
 		*ptr++ = 0;
@@ -1628,7 +1790,6 @@ static int sstp_recv_msg_call_connected(struct sstp_conn_t *conn, struct sstp_ct
 			log_ppp_error("sstp: invalid Compound MAC\n");
 			return sstp_abort(conn, 0);
 		}
-#endif
 	}
 
 	if (conn->timeout_timer.tpd)
@@ -1795,11 +1956,9 @@ static int sstp_recv_data_packet(struct sstp_conn_t *conn, struct sstp_hdr *hdr)
 {
 	struct buffer_t *buf;
 	int size;
-#if !PPP_SYNC
 	uint8_t *src, *dst, byte;
 	uint16_t fcs;
 	int n;
-#endif
 
 	switch (conn->sstp_state) {
 	case STATE_SERVER_CALL_CONNECTED_PENDING:
@@ -1813,16 +1972,21 @@ static int sstp_recv_data_packet(struct sstp_conn_t *conn, struct sstp_hdr *hdr)
 	if (size == 0)
 		return 0;
 
-#if PPP_SYNC
-	buf = alloc_buf(size);
-	if (!buf) {
-		log_error("sstp: no memory\n");
-		return -1;
+	if (conn->ppp_mode == PPP_MODE_SEQPACKET) {
+		/* one datagram is one frame, no framing needed */
+		buf = alloc_buf(size);
+		if (!buf) {
+			log_error("sstp: no memory\n");
+			return -1;
+		}
+
+		buf_put_data(buf, hdr->data, size);
+
+		return ppp_send(conn, buf);
 	}
 
-	buf_put_data(buf, hdr->data, size);
-#else
-	buf = alloc_buf(size*2 + 2 + PPP_FCSLEN);
+	/* payload and FCS octets may both double when escaped, plus 2 flags */
+	buf = alloc_buf((size + PPP_FCSLEN) * 2 + 2);
 	if (!buf) {
 		log_error("sstp: no memory\n");
 		return -1;
@@ -1851,7 +2015,6 @@ static int sstp_recv_data_packet(struct sstp_conn_t *conn, struct sstp_hdr *hdr)
 	*dst++ = PPP_FLAG;
 
 	buf_put(buf, dst - buf->tail);
-#endif
 
 	return ppp_send(conn, buf);
 }
@@ -1915,8 +2078,8 @@ static int sstp_handler(struct sstp_conn_t *conn, struct buffer_t *buf)
 		}
 
 		n = ntohs(hdr->length);
-		if (n > SSTP_MAX_PACKET_SIZE) {
-			log_ppp_error("recv [SSTP too long packet]\n");
+		if (n < sizeof(*hdr) || n > SSTP_MAX_PACKET_SIZE) {
+			log_ppp_error("recv [SSTP invalid packet length %d]\n", n);
 			return -1;
 		} else if (n > buf->len)
 			break;
@@ -1954,8 +2117,6 @@ static int sstp_read(struct triton_md_handler_t *h)
 		n = conn->handler(conn, buf);
 		if (n < 0)
 			goto drop;
-		else if (n > 0)
-			return 1;
 
 		buf_expand_tail(buf, SSTP_MAX_PACKET_SIZE);
 	}
@@ -2070,8 +2231,9 @@ static int sstp_write(struct triton_md_handler_t *h)
 					continue;
 				if (errno == EAGAIN)
 					goto defer;
-				if (conf_verbose && errno != EPIPE)
-					log_ppp_info2("sstp: write: %s\n", strerror(errno));
+				if (errno == EPIPE)
+					goto drop;
+				log_ppp_error("sstp: write: %s\n", strerror(errno));
 				goto drop;
 			} else if (n == 0)
 				goto defer;
@@ -2103,6 +2265,31 @@ static int sstp_send(struct sstp_conn_t *conn, struct buffer_t *buf)
 	sstp_queue(conn, buf);
 	triton_md_enable_handler(&conn->hnd, MD_MODE_WRITE);
 	return 0;
+}
+
+static void sstp_flush(struct sstp_conn_t *conn)
+{
+	struct buffer_t *buf;
+	int n;
+
+	while (!list_empty(&conn->out_queue)) {
+		buf = list_first_entry(&conn->out_queue, typeof(*buf), entry);
+		while (buf->len) {
+			n = conn->stream->write(conn->stream, buf->head, buf->len);
+			if (n < 0) {
+				if (errno == EINTR)
+					continue;
+				if (errno == EPIPE)
+					break;
+				log_ppp_error("sstp: write: %s\n", strerror(errno));
+				break;
+			} else if (n == 0)
+				break;
+			buf_pull(buf, n);
+		}
+		list_del(&buf->entry);
+		free_buf(buf);
+	}
 }
 
 static void sstp_msg_echo(struct triton_timer_t *t)
@@ -2206,6 +2393,7 @@ static void sstp_disconnect(struct sstp_conn_t *conn)
 		triton_timer_del(&conn->hello_timer);
 
 	if (conn->hnd.tpd) {
+		sstp_flush(conn);
 		triton_md_unregister_handler(&conn->hnd, 0);
 		conn->stream->close(conn->stream);
 	}
@@ -2214,17 +2402,17 @@ static void sstp_disconnect(struct sstp_conn_t *conn)
 
 	switch (conn->ppp_state) {
 	case STATE_INIT:
-		__sync_sub_and_fetch(&stat_starting, 1);
+		sstp_stat_dec(&serv.stat.starting);
 		break;
 	case STATE_STARTING:
 	case STATE_AUTHORIZED:
 	case STATE_STARTED:
 		conn->ppp_state = STATE_FINISHED;
-		__sync_sub_and_fetch(&stat_active, 1);
+		sstp_stat_dec(&serv.stat.active);
 		ap_session_terminate(&conn->ppp.ses, TERM_LOST_CARRIER, 1);
 		break;
 	case STATE_FINISHED:
-		__sync_sub_and_fetch(&stat_active, 1);
+		sstp_stat_dec(&serv.stat.active);
 		break;
 	}
 	triton_event_fire(EV_CTRL_FINISHED, &conn->ppp.ses);
@@ -2260,11 +2448,9 @@ static void sstp_start(struct sstp_conn_t *conn)
 {
 	log_debug("sstp: starting\n");
 
-#ifdef CRYPTO_OPENSSL
 	if (serv.ssl_ctx)
 		conn->stream = ssl_stream_init(conn->hnd.fd, serv.ssl_ctx);
 	else
-#endif
 		conn->stream = stream_init(conn->hnd.fd);
 	if (!conn->stream) {
 		log_error("sstp: stream open error: %s\n", strerror(errno));
@@ -2305,12 +2491,12 @@ static int sstp_connect(struct triton_md_handler_t *h)
 			continue;
 		}
 
-		if (conf_max_starting && ap_session_stat.starting >= conf_max_starting) {
+		if (conf_max_starting && ap_session_stat_starting() >= conf_max_starting) {
 			close(sock);
 			continue;
 		}
 
-		if (conf_max_sessions && ap_session_stat.active + ap_session_stat.starting >= conf_max_sessions) {
+		if (conf_max_sessions && ap_session_stat_active() + ap_session_stat_starting() >= conf_max_sessions) {
 			close(sock);
 			continue;
 		}
@@ -2377,6 +2563,7 @@ static int sstp_connect(struct triton_md_handler_t *h)
 
 		conn->sstp_state = STATE_SERVER_CALL_DISCONNECTED;
 		conn->ppp_state = STATE_INIT;
+		conn->ppp_mode = conf_ppp_mode;
 		conn->handler = conf_proxyproto ? proxy_handler : http_handler;
 
 		//conn->bypass_auth = conf_bypass_auth;
@@ -2431,7 +2618,7 @@ static int sstp_connect(struct triton_md_handler_t *h)
 
 		triton_event_fire(EV_CTRL_STARTING, &conn->ppp.ses);
 
-		__sync_add_and_fetch(&stat_starting, 1);
+		sstp_stat_inc(&serv.stat.starting);
 	}
 
 	return 0;
@@ -2444,17 +2631,14 @@ static void sstp_serv_close(struct triton_context_t *ctx)
 	triton_md_unregister_handler(&serv->hnd, 1);
 	triton_context_unregister(ctx);
 
-#ifdef CRYPTO_OPENSSL
 	if (serv->ssl_ctx)
 		SSL_CTX_free(serv->ssl_ctx);
 	serv->ssl_ctx = NULL;
-#endif
 
 	if (serv->addr.u.sa.sa_family == AF_UNIX && serv->addr.u.sun.sun_path[0])
 		unlink(serv->addr.u.sun.sun_path);
 }
 
-#ifdef CRYPTO_OPENSSL
 #ifdef SSL_CTRL_SET_TLSEXT_HOSTNAME
 static int ssl_servername(SSL *ssl, int *al, void *arg)
 {
@@ -2488,32 +2672,19 @@ static void ssl_info_cb(const SSL *ssl, int where, int ret)
 #endif
 #endif
 
+static void ssl_set_cert_hashes(const X509 *cert) {
+	if (conf_hash_protocol & CERT_HASH_PROTOCOL_SHA1)
+		X509_digest(cert, EVP_sha1(), conf_hash_sha1.hash, &conf_hash_sha1.len);
+	if (conf_hash_protocol & CERT_HASH_PROTOCOL_SHA256)
+		X509_digest(cert, EVP_sha256(), conf_hash_sha256.hash, &conf_hash_sha256.len);
+}
+
 static void ssl_load_config(struct sstp_serv_t *serv, const char *servername)
 {
 	SSL_CTX *old_ctx, *ssl_ctx = NULL;
 	X509 *cert = NULL;
 	BIO *in = NULL;
 	char *opt;
-
-	opt = conf_get_opt("sstp", "ssl-pemfile");
-	if (opt) {
-		in = BIO_new(BIO_s_file());
-		if (!in) {
-			log_error("sstp: %s error: %s\n", "ssl-pemfile", ERR_error_string(ERR_get_error(), NULL));
-			goto error;
-		}
-
-		if (BIO_read_filename(in, opt) <= 0) {
-			log_error("sstp: %s error: %s\n", "ssl-pemfile", ERR_error_string(ERR_get_error(), NULL));
-			goto error;
-		}
-
-		cert = PEM_read_bio_X509(in, NULL, NULL, NULL);
-		if (!cert) {
-			log_error("sstp: %s error: %s\n", "ssl-pemfile", ERR_error_string(ERR_get_error(), NULL));
-			goto error;
-		}
-	}
 
 	opt = conf_get_opt("sstp", "accept");
 	if (opt && strhas(opt, "ssl", ',')) {
@@ -2607,6 +2778,8 @@ static void ssl_load_config(struct sstp_serv_t *serv, const char *servername)
 #else
 			DH *dh;
 
+			in = BIO_new(BIO_s_file());
+
 			if (BIO_read_filename(in, opt) <= 0) {
 				log_error("sstp: %s error: %s\n", "ssl-dhparam", ERR_error_string(ERR_get_error(), NULL));
 				goto error;
@@ -2617,6 +2790,10 @@ static void ssl_load_config(struct sstp_serv_t *serv, const char *servername)
 				log_error("sstp: %s error: %s\n", "ssl-dhparam", ERR_error_string(ERR_get_error(), NULL));
 				goto error;
 			}
+
+			if (!BIO_free(in))
+				abort();
+			in = NULL;
 
 			SSL_CTX_set_tmp_dh(ssl_ctx, dh);
 			DH_free(dh);
@@ -2670,12 +2847,21 @@ static void ssl_load_config(struct sstp_serv_t *serv, const char *servername)
 		if (opt && atoi(opt))
 			SSL_CTX_set_options(ssl_ctx, SSL_OP_CIPHER_SERVER_PREFERENCE);
 
-		if (cert && SSL_CTX_use_certificate(ssl_ctx, cert) != 1) {
-			log_error("sstp: %s error: %s\n", "ssl-pemfile", ERR_error_string(ERR_get_error(), NULL));
-			goto error;
+		opt = conf_get_opt("sstp", "ssl-pemfile");
+		if (opt) {
+			if (SSL_CTX_use_certificate_chain_file(ssl_ctx, opt) != 1) {
+				log_error("sstp: %s error: %s\n", "ssl-pemfile", ERR_error_string(ERR_get_error(), NULL));
+				goto error;
+			}
+			// cert is a reference. Do not free it.
+			X509 *cert_ref = SSL_CTX_get0_certificate(ssl_ctx);
+			if (!cert_ref) {
+				log_error("sstp: %s error: %s\n", "ssl-pemfile", ERR_error_string(ERR_get_error(), NULL));
+				goto error;
+			}
+			ssl_set_cert_hashes(cert_ref);
 		}
-
-		opt = conf_get_opt("sstp", "ssl-keyfile") ? : conf_get_opt("sstp", "ssl-pemfile");
+		opt = conf_get_opt("sstp", "ssl-keyfile") ? : opt;
 		if ((opt && SSL_CTX_use_PrivateKey_file(ssl_ctx, opt, SSL_FILETYPE_PEM) != 1) ||
 		    SSL_CTX_check_private_key(ssl_ctx) != 1) {
 			log_error("sstp: %s error: %s\n", "ssl-keyfile", ERR_error_string(ERR_get_error(), NULL));
@@ -2703,13 +2889,30 @@ static void ssl_load_config(struct sstp_serv_t *serv, const char *servername)
 		opt = conf_get_opt("sstp", "ssl");
 		if (opt && atoi(opt) > 0)
 			goto legacy_ssl;
-	}
 
-	if (cert) {
-		if (conf_hash_protocol & CERT_HASH_PROTOCOL_SHA1)
-			X509_digest(cert, EVP_sha1(), conf_hash_sha1.hash, &conf_hash_sha1.len);
-		if (conf_hash_protocol & CERT_HASH_PROTOCOL_SHA256)
-			X509_digest(cert, EVP_sha256(), conf_hash_sha256.hash, &conf_hash_sha256.len);
+		opt = conf_get_opt("sstp", "ssl-pemfile");
+		if (opt) {
+			in = BIO_new(BIO_s_file());
+			if (!in) {
+				log_error("sstp: %s error: %s\n", "ssl-pemfile", ERR_error_string(ERR_get_error(), NULL));
+				goto error;
+			}
+
+			if (BIO_read_filename(in, opt) <= 0) {
+				log_error("sstp: %s error: %s\n", "ssl-pemfile", ERR_error_string(ERR_get_error(), NULL));
+				goto error;
+			}
+
+			cert = PEM_read_bio_X509(in, NULL, NULL, NULL);
+			if (!cert) {
+				log_error("sstp: %s error: %s\n", "ssl-pemfile", ERR_error_string(ERR_get_error(), NULL));
+				goto error;
+			}
+			if (!BIO_free(in))
+				abort();
+			in = NULL;
+			ssl_set_cert_hashes(cert);
+		}
 	}
 
 	old_ctx = serv->ssl_ctx;
@@ -2721,10 +2924,9 @@ error:
 		SSL_CTX_free(ssl_ctx);
 	if (cert)
 		X509_free(cert);
-	if (in)
-		BIO_free(in);
+	if (in && !BIO_free(in))
+		abort();
 }
-#endif
 
 static void ev_mppe_keys(struct ev_mppe_keys_t *ev)
 {
@@ -2758,17 +2960,15 @@ static void ev_ses_authorized(struct ap_session *ses)
 
 static int show_stat_exec(const char *cmd, char * const *fields, int fields_cnt, void *client)
 {
+	struct sstp_stat_t stat;
+
+	sstp_stat_get(&stat);
+
 	cli_send(client, "sstp:\r\n");
-	cli_sendv(client,"  starting: %u\r\n", stat_starting);
-	cli_sendv(client,"  active: %u\r\n", stat_active);
+	cli_sendv(client,"  starting: %u\r\n", stat.starting);
+	cli_sendv(client,"  active: %u\r\n", stat.active);
 
 	return CLI_CMD_OK;
-}
-
-void __export sstp_get_stat(unsigned int **starting, unsigned int **active)
-{
-	*starting = &stat_starting;
-	*active = &stat_active;
 }
 
 static void load_config(void)
@@ -2785,15 +2985,15 @@ static void load_config(void)
 	opt = conf_get_opt("sstp", "http-error");
 	if (opt) {
 		if (strcmp(opt, "deny") == 0)
-			conf_http_mode = 0;
+			conf_http_mode = HTTP_ERR_DENY;
 		else if (strcmp(opt, "allow") == 0)
-			conf_http_mode = -1;
+			conf_http_mode = HTTP_ERR_ALLOW;
 		else if (strstr(opt, "://") != NULL) {
 			conf_http_url = opt;
 			opt = strstr(opt, "://") + 3;
 			while (*opt == '/')
 				opt++;
-			conf_http_mode = strchr(opt, '/') ? 1 : 2;
+			conf_http_mode = strchr(opt, '/') ? HTTP_ERR_REDIRECT : HTTP_ERR_REDIRECT_APPEND;
 		}
 	}
 
@@ -2809,15 +3009,15 @@ static void load_config(void)
 	opt = conf_get_opt("sstp", "accept");
 	conf_proxyproto = opt && strhas(opt, "proxy", ',');
 
-#ifdef CRYPTO_OPENSSL
 	ssl_load_config(&serv, conf_hostname);
-	opt = serv.ssl_ctx ? "enabled" : "disabled";
-#else
-	opt = "not available";
-#endif
+
 	if (conf_verbose) {
-		log_info2("sstp: SSL/TLS support %s, PROXY support %s\n",
-				opt, conf_proxyproto ? "enabled" : "disabled");
+		log_info2("sstp: SSL/TLS %s, PROXY %s, PPP mode %s\n",
+				serv.ssl_ctx ? "enabled" : "disabled",
+				conf_proxyproto ? "enabled" : "disabled",
+				conf_ppp_mode == PPP_MODE_AUTO ? "AUTO" :
+				conf_ppp_mode == PPP_MODE_ASYNC ? "ASYNC" :
+				conf_ppp_mode == PPP_MODE_SEQPACKET ? "SEQPACKET" : "unknown");
 	}
 
 	opt = conf_get_opt("sstp", "cert-hash-sha1");
@@ -2891,7 +3091,7 @@ static void sstp_init(void)
 	struct sockaddr_t *addr = &serv.addr;
 	struct linger linger;
 	struct stat st;
-	int port, value;
+	int port, value, fd;
 	char *opt;
 
 	opt = conf_get_opt("sstp", "port");
@@ -2967,6 +3167,32 @@ static void sstp_init(void)
 	if (fcntl(serv.hnd.fd, F_SETFL, value | O_NONBLOCK)) {
 		log_emerg("sstp: failed to set nonblocking mode: %s\n", strerror(errno));
 		goto error_unlink;
+	}
+
+	opt = conf_get_opt("sstp", "ppp-mode");
+	if (opt) {
+		if (!strcmp(opt, "auto"))
+			conf_ppp_mode = PPP_MODE_AUTO;
+		else if (!strcmp(opt, "seqpacket"))
+			conf_ppp_mode = PPP_MODE_SEQPACKET;
+		else if (!strcmp(opt, "async"))
+			conf_ppp_mode = PPP_MODE_ASYNC;
+	}
+	if (conf_ppp_mode != PPP_MODE_ASYNC) {
+		fd = socket(AF_PPPOX, SOCK_SEQPACKET, PX_PROTO_OSEQ);
+		if (fd >= 0)
+			close(fd);
+		else if (access("/sys/module/ppposeq", F_OK) && system("modprobe -q ppposeq"))
+			log_warn("failed to load ppposeq kernel module\n");
+	}
+	if (conf_ppp_mode == PPP_MODE_AUTO) {
+		fd = socket(AF_PPPOX, SOCK_SEQPACKET, PX_PROTO_OSEQ);
+		if (fd >= 0) {
+			conf_ppp_mode = PPP_MODE_SEQPACKET;
+			close(fd);
+		} else {
+			conf_ppp_mode = PPP_MODE_ASYNC;
+		}
 	}
 
 	conn_pool = mempool_create(sizeof(struct sstp_conn_t));

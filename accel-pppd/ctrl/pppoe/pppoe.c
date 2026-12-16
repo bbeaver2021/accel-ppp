@@ -11,11 +11,6 @@
 #include <net/ethernet.h>
 #include <netpacket/packet.h>
 #include <arpa/inet.h>
-#ifdef HAVE_PRINTF_H
-#include <printf.h>
-#endif
-
-#include "crypto.h"
 
 #include "events.h"
 #include "triton.h"
@@ -29,6 +24,7 @@
 #endif
 
 #include "iputils.h"
+#include "utils.h"
 #include "connlimit.h"
 #include "vlan_mon.h"
 
@@ -38,16 +34,13 @@
 
 #define SID_MAX 65536
 
-#ifndef min
-#define min(x,y) ((x)<(y)?(x):(y))
-#endif
-
 struct pppoe_conn_t {
 	struct list_head entry;
 	struct triton_context_t ctx;
 	struct pppoe_serv_t *serv;
 	uint16_t sid;
 	uint8_t addr[ETH_ALEN];
+	unsigned int ppp_starting:1;
 	unsigned int ppp_started:1;
 
 	struct pppoe_tag *relay_sid;
@@ -114,17 +107,8 @@ static mempool_t conn_pool;
 static mempool_t pado_pool;
 static mempool_t padi_pool;
 
-unsigned int stat_starting;
-unsigned int stat_active;
-unsigned int stat_delayed_pado;
-unsigned long stat_PADI_recv;
-unsigned long stat_PADI_drop;
-unsigned long stat_PADO_sent;
-unsigned long stat_PADR_recv;
-unsigned long stat_PADR_dup_recv;
-unsigned long stat_PADS_sent;
+static struct pppoe_stat_t pppoe_stat;
 unsigned int total_padi_cnt;
-unsigned long stat_filtered;
 
 pthread_rwlock_t serv_lock = PTHREAD_RWLOCK_INITIALIZER;
 LIST_HEAD(serv_list);
@@ -135,6 +119,35 @@ static pthread_mutex_t sid_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned long *sid_map;
 static unsigned long *sid_ptr;
 static int sid_idx;
+
+void __export pppoe_stat_get(struct pppoe_stat_t *stat)
+{
+	stat->starting = __atomic_load_n(&pppoe_stat.starting, __ATOMIC_RELAXED);
+	stat->active = __atomic_load_n(&pppoe_stat.active, __ATOMIC_RELAXED);
+	stat->delayed_PADO = __atomic_load_n(&pppoe_stat.delayed_PADO, __ATOMIC_RELAXED);
+	stat->PADI_recv = __atomic_load_n(&pppoe_stat.PADI_recv, __ATOMIC_RELAXED);
+	stat->PADI_drop = __atomic_load_n(&pppoe_stat.PADI_drop, __ATOMIC_RELAXED);
+	stat->PADO_sent = __atomic_load_n(&pppoe_stat.PADO_sent, __ATOMIC_RELAXED);
+	stat->PADR_recv = __atomic_load_n(&pppoe_stat.PADR_recv, __ATOMIC_RELAXED);
+	stat->PADR_dup_recv = __atomic_load_n(&pppoe_stat.PADR_dup_recv, __ATOMIC_RELAXED);
+	stat->PADS_sent = __atomic_load_n(&pppoe_stat.PADS_sent, __ATOMIC_RELAXED);
+	stat->filtered = __atomic_load_n(&pppoe_stat.filtered, __ATOMIC_RELAXED);
+}
+
+unsigned int __export pppoe_stat_starting(void)
+{
+	return __atomic_load_n(&pppoe_stat.starting, __ATOMIC_RELAXED);
+}
+
+unsigned int __export pppoe_stat_active(void)
+{
+	return __atomic_load_n(&pppoe_stat.active, __ATOMIC_RELAXED);
+}
+
+void __export pppoe_stat_add_filtered(void)
+{
+	__atomic_add_fetch(&pppoe_stat.filtered, 1, __ATOMIC_RELAXED);
+}
 
 static uint8_t bc_addr[ETH_ALEN] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
 
@@ -173,9 +186,12 @@ static void disconnect(struct pppoe_conn_t *conn)
 	struct pppoe_serv_t *serv = conn->serv;
 
 	if (conn->ppp_started) {
-		dpado_check_prev(__sync_fetch_and_sub(&stat_active, 1));
+		dpado_check_prev(__atomic_fetch_sub(&pppoe_stat.active, 1, __ATOMIC_RELAXED));
 		conn->ppp_started = 0;
 		ap_session_terminate(&conn->ppp.ses, TERM_USER_REQUEST, 1);
+	} else if (conn->ppp_starting) {
+		__atomic_sub_fetch(&pppoe_stat.starting, 1, __ATOMIC_RELAXED);
+		conn->ppp_starting = 0;
 	}
 
 	pppoe_send_PADT(conn);
@@ -200,7 +216,7 @@ static void disconnect(struct pppoe_conn_t *conn)
 		pthread_mutex_unlock(&serv->lock);
 
 	pthread_mutex_lock(&sid_lock);
-	sid_map[conn->sid/(8*sizeof(long))] |= 1 << (conn->sid % (8*sizeof(long)));
+	sid_map[conn->sid/(8*sizeof(long))] |= 1UL << (conn->sid % (8*sizeof(long)));
 	pthread_mutex_unlock(&sid_lock);
 
 	_free(conn->ctrl.service_name);
@@ -232,7 +248,7 @@ static void ppp_finished(struct ap_session *ses)
 	log_ppp_debug("pppoe: ppp finished\n");
 
 	if (conn->ppp_started) {
-		dpado_check_prev(__sync_fetch_and_sub(&stat_active, 1));
+		dpado_check_prev(__atomic_fetch_sub(&pppoe_stat.active, 1, __ATOMIC_RELAXED));
 		conn->ppp_started = 0;
 		triton_context_call(&conn->ctx, (triton_event_func)disconnect, conn);
 	}
@@ -279,8 +295,14 @@ static void pppoe_conn_ctx_switch(struct triton_context_t *ctx, void *arg)
 
 static struct pppoe_conn_t *allocate_channel(struct pppoe_serv_t *serv, const uint8_t *addr, const struct pppoe_tag *host_uniq, const struct pppoe_tag *relay_sid, const struct pppoe_tag *service_name, const struct pppoe_tag *tr101, const uint8_t *cookie, uint16_t ppp_max_payload)
 {
+	struct pppoe_tag empty_service_name = {
+		.tag_type = htons(TAG_SERVICE_NAME),
+	};
 	struct pppoe_conn_t *conn;
 	unsigned long *old_sid_ptr;
+
+	if (!service_name)
+		service_name = &empty_service_name;
 
 	conn = mempool_alloc(conn_pool);
 	if (!conn) {
@@ -450,6 +472,9 @@ static void connect_channel(struct pppoe_conn_t *conn)
 	struct sockaddr_pppox sp;
 
 	triton_event_fire(EV_CTRL_STARTING, &conn->ppp.ses);
+	conn->ppp_starting = 1;
+	__atomic_add_fetch(&pppoe_stat.starting, 1, __ATOMIC_RELAXED);
+
 	triton_event_fire(EV_CTRL_STARTED, &conn->ppp.ses);
 
 	sock = net->socket(AF_PPPOX, SOCK_DGRAM, PX_PROTO_OE);
@@ -486,9 +511,11 @@ static void connect_channel(struct pppoe_conn_t *conn)
 	}
 #endif
 
+	conn->ppp_starting = 0;
 	conn->ppp_started = 1;
 
-	dpado_check_next(__sync_add_and_fetch(&stat_active, 1));
+	__atomic_sub_fetch(&pppoe_stat.starting, 1, __ATOMIC_RELAXED);
+	dpado_check_next(__atomic_add_fetch(&pppoe_stat.active, 1, __ATOMIC_RELAXED));
 
 	return;
 
@@ -529,7 +556,12 @@ static void print_tag_octets(struct pppoe_tag *tag)
 
 static void print_tag_u16(struct pppoe_tag *tag)
 {
-	log_info2("%i", (uint16_t)ntohs(*(uint16_t *)tag->tag_data));
+	if (ntohs(tag->tag_len) != sizeof(uint16_t)) {
+		log_info2("invalid");
+		return;
+	}
+
+	log_info2("%i", u_read_be16(tag->tag_data));
 }
 
 static void print_packet(const char *ifname, const char *op, uint8_t *pack)
@@ -606,7 +638,7 @@ static void print_packet(const char *ifname, const char *op, uint8_t *pack)
 				if (ntohs(tag->tag_len) < 4)
 					log_info2(" <Vendor-Specific invalid>");
 				else
-					log_info2(" <Vendor-Specific %x>", ntohl(*(uint32_t *)tag->tag_data));
+					log_info2(" <Vendor-Specific %x>", u_read_be32(tag->tag_data));
 				break;
 			case TAG_RELAY_SESSION_ID:
 				log_info2(" <Relay-Session-Id ");
@@ -674,7 +706,10 @@ static void generate_cookie(struct pppoe_serv_t *serv, const uint8_t *src, uint8
 	} else
 		memset(u1.raw + 16, 0, 4);
 
-	*(uint32_t *)(u1.raw + 20) = ts.tv_sec + conf_cookie_timeout;
+	{
+		uint32_t expires = ts.tv_sec + conf_cookie_timeout;
+		memcpy(u1.raw + 20, &expires, sizeof(expires));
+	}
 
 	for (i = 0; i < 3; i++)
 		DES_ecb_encrypt(&u1.b[i], &u2.b[i], &ks, DES_ENCRYPT);
@@ -712,8 +747,12 @@ static int check_cookie(struct pppoe_serv_t *serv, const uint8_t *src, const uin
 	for (i = 0; i < 3; i++)
 		DES_ecb_encrypt(&u2.b[i], &u1.b[i], &ks, DES_DECRYPT);
 
-	if (*(uint32_t *)(u1.raw + 20) < ts.tv_sec)
-		return 1;
+	{
+		uint32_t expires;
+		memcpy(&expires, u1.raw + 20, sizeof(expires));
+		if (expires < ts.tv_sec)
+			return 1;
+	}
 
 	MD5_Init(&ctx);
 	MD5_Update(&ctx, serv->secret, SECRET_LENGTH);
@@ -762,7 +801,7 @@ static int add_tag2(uint8_t *pack, size_t pack_size, const struct pppoe_tag *t)
 {
 	struct pppoe_hdr *hdr = (struct pppoe_hdr *)(pack + ETH_HLEN);
 	struct pppoe_tag *tag = (struct pppoe_tag *)(pack + ETH_HLEN + sizeof(*hdr) + ntohs(hdr->length));
-	if (pack_size <= ETH_HLEN + sizeof(*hdr) + ntohs(hdr->length) + ntohs(t->tag_len) || ntohs(t->tag_len) < 0)
+	if (pack_size <= ETH_HLEN + sizeof(*hdr) + ntohs(hdr->length) + sizeof(*t) + ntohs(t->tag_len))
 		return -1;
 
 	memcpy(tag, t, sizeof(*t) + ntohs(t->tag_len));
@@ -822,7 +861,7 @@ static void pppoe_send_PADO(struct pppoe_serv_t *serv, const uint8_t *addr, cons
 	if (conf_verbose)
 		print_packet(serv->ifname, "send", pack);
 
-	__sync_add_and_fetch(&stat_PADO_sent, 1);
+	__atomic_add_fetch(&pppoe_stat.PADO_sent, 1, __ATOMIC_RELAXED);
 	pppoe_send(serv, pack);
 }
 
@@ -871,7 +910,7 @@ static void pppoe_send_PADS(struct pppoe_conn_t *conn)
 	if (conf_verbose)
 		print_packet(conn->serv->ifname, "send", pack);
 
-	__sync_add_and_fetch(&stat_PADS_sent, 1);
+	__atomic_add_fetch(&pppoe_stat.PADS_sent, 1, __ATOMIC_RELAXED);
 	pppoe_send(conn->serv, pack);
 }
 
@@ -898,7 +937,7 @@ static void free_delayed_pado(struct delayed_pado_t *pado)
 {
 	triton_timer_del(&pado->timer);
 
-	__sync_sub_and_fetch(&stat_delayed_pado, 1);
+	__atomic_sub_fetch(&pppoe_stat.delayed_PADO, 1, __ATOMIC_RELAXED);
 	list_del(&pado->entry);
 
 	if (pado->host_uniq)
@@ -984,19 +1023,19 @@ static void pppoe_recv_PADI(struct pppoe_serv_t *serv, uint8_t *pack, int size)
 	struct timespec ts;
 	uint16_t ppp_max_payload = 0;
 
-	__sync_add_and_fetch(&stat_PADI_recv, 1);
+	__atomic_add_fetch(&pppoe_stat.PADI_recv, 1, __ATOMIC_RELAXED);
 
 	if (ap_shutdown || pado_delay == -1)
 		return;
 
-	if (conf_max_starting && ap_session_stat.starting >= conf_max_starting)
+	if (conf_max_starting && ap_session_stat_starting() >= conf_max_starting)
 		return;
 
-	if (conf_max_sessions && ap_session_stat.active + ap_session_stat.starting >= conf_max_sessions)
+	if (conf_max_sessions && ap_session_stat_active() + ap_session_stat_starting() >= conf_max_sessions)
 		return;
 
 	if (check_padi_limit(serv, ethhdr->h_source)) {
-		__sync_add_and_fetch(&stat_PADI_drop, 1);
+		__atomic_add_fetch(&pppoe_stat.PADI_drop, 1, __ATOMIC_RELAXED);
 		if (conf_verbose) {
 			clock_gettime(CLOCK_MONOTONIC, &ts);
 			if (ts.tv_sec - 60 >= serv->last_padi_limit_warn) {
@@ -1013,11 +1052,13 @@ static void pppoe_recv_PADI(struct pppoe_serv_t *serv, uint8_t *pack, int size)
 	len = ntohs(hdr->length);
 	for (n = 0; n < len; n += sizeof(*tag) + ntohs(tag->tag_len)) {
 		tag = (struct pppoe_tag *)(pack + ETH_HLEN + sizeof(*hdr) + n);
+		if (n + sizeof(*tag) > len)
+			return;
 		if (n + sizeof(*tag) + ntohs(tag->tag_len) > len)
 			return;
 		switch (ntohs(tag->tag_type)) {
 			case TAG_END_OF_LIST:
-				break;
+				goto tags_done;
 			case TAG_SERVICE_NAME:
 				if (tag->tag_len == 0 && conf_accept_blank_service) {
 					service_match = 1;
@@ -1044,10 +1085,11 @@ static void pppoe_recv_PADI(struct pppoe_serv_t *serv, uint8_t *pack, int size)
 				break;
 			case TAG_PPP_MAX_PAYLOAD:
 				if (ntohs(tag->tag_len) == 2)
-					ppp_max_payload = ntohs(*(uint16_t *)tag->tag_data);
+					ppp_max_payload = u_read_be16(tag->tag_data);
 				break;
 		}
 	}
+tags_done:
 
 	if (conf_verbose)
 		print_packet(serv->ifname, "recv", pack);
@@ -1098,7 +1140,7 @@ static void pppoe_recv_PADI(struct pppoe_serv_t *serv, uint8_t *pack, int size)
 		triton_timer_add(&serv->ctx, &pado->timer, 0);
 
 		list_add_tail(&pado->entry, &serv->pado_list);
-		__sync_add_and_fetch(&stat_delayed_pado, 1);
+		__atomic_add_fetch(&pppoe_stat.delayed_PADO, 1, __ATOMIC_RELAXED);
 	} else
 		pppoe_send_PADO(serv, ethhdr->h_source, host_uniq_tag, relay_sid_tag, service_name_tag, ppp_max_payload);
 }
@@ -1114,19 +1156,20 @@ static void pppoe_recv_PADR(struct pppoe_serv_t *serv, uint8_t *pack, int size)
 	struct pppoe_tag *service_name_tag = NULL;
 	struct pppoe_tag *tr101_tag = NULL;
 	int n, service_match = 0;
+	int service_name_count = 0;
 	struct pppoe_conn_t *conn;
 	int vendor_id;
 	uint16_t ppp_max_payload = 0;
 
-	__sync_add_and_fetch(&stat_PADR_recv, 1);
+	__atomic_add_fetch(&pppoe_stat.PADR_recv, 1, __ATOMIC_RELAXED);
 
 	if (ap_shutdown)
 		return;
 
-	if (conf_max_starting && ap_session_stat.starting >= conf_max_starting)
+	if (conf_max_starting && ap_session_stat_starting() >= conf_max_starting)
 		return;
 
-	if (conf_max_sessions && ap_session_stat.active + ap_session_stat.starting >= conf_max_sessions)
+	if (conf_max_sessions && ap_session_stat_active() + ap_session_stat_starting() >= conf_max_sessions)
 		return;
 
 	if (!memcmp(ethhdr->h_dest, bc_addr, ETH_ALEN)) {
@@ -1159,9 +1202,10 @@ static void pppoe_recv_PADR(struct pppoe_serv_t *serv, uint8_t *pack, int size)
 		}
 		switch (ntohs(tag->tag_type)) {
 			case TAG_END_OF_LIST:
-				break;
+				goto padr_tags_done;
 			case TAG_SERVICE_NAME:
 				service_name_tag = tag;
+				service_name_count++;
 				if (tag->tag_len == 0)
 					service_match = 1;
 				else if (conf_service_name[0]) {
@@ -1190,20 +1234,28 @@ static void pppoe_recv_PADR(struct pppoe_serv_t *serv, uint8_t *pack, int size)
 			case TAG_VENDOR_SPECIFIC:
 				if (ntohs(tag->tag_len) < 4)
 					continue;
-				vendor_id = ntohl(*(uint32_t *)tag->tag_data);
+				vendor_id = u_read_be32(tag->tag_data);
 				if (vendor_id == VENDOR_ADSL_FORUM)
 					if (conf_tr101)
 						tr101_tag = tag;
+				break;
 			case TAG_PPP_MAX_PAYLOAD:
 				if (ntohs(tag->tag_len) == 2)
-					ppp_max_payload = ntohs(*(uint16_t *)tag->tag_data);
+					ppp_max_payload = u_read_be16(tag->tag_data);
 				break;
 		}
 	}
+padr_tags_done:
 
 	if (!ac_cookie_tag) {
 		if (conf_verbose)
 			log_warn("pppoe: discard PADR packet (no AC-Cookie tag present)\n");
+		return;
+	}
+
+	if (service_name_count != 1) {
+		if (conf_verbose)
+			log_warn("pppoe: discard PADR packet (expected exactly one Service-Name tag)\n");
 		return;
 	}
 
@@ -1229,7 +1281,7 @@ static void pppoe_recv_PADR(struct pppoe_serv_t *serv, uint8_t *pack, int size)
 	pthread_mutex_lock(&serv->lock);
 	conn = find_channel(serv, (uint8_t *)ac_cookie_tag->tag_data);
 	if (conn && !conn->ppp.ses.username) {
-		__sync_add_and_fetch(&stat_PADR_dup_recv, 1);
+		__atomic_add_fetch(&pppoe_stat.PADR_dup_recv, 1, __ATOMIC_RELAXED);
 		pppoe_send_PADS(conn);
 	}
 	pthread_mutex_unlock(&serv->lock);
@@ -1643,12 +1695,6 @@ void pppoe_server_stop(const char *ifname)
 		break;
 	}
 	pthread_rwlock_unlock(&serv_lock);
-}
-
-void __export pppoe_get_stat(unsigned int **starting, unsigned int **active)
-{
-	*starting = &stat_starting;
-	*active = &stat_active;
 }
 
 static int init_secret(struct pppoe_serv_t *serv)
